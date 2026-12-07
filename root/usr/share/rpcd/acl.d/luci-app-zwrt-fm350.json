@@ -1,0 +1,89 @@
+{
+	"luci-app-zwrt-fm350": {
+		"description": "ZWRT 5G 模组中心（Fibocom FM350-GL Rust 守护 fm350d）",
+		"read": {
+			"ubus": {
+				"luci.fm350": [
+					"status",
+					"summary",
+					"rf_history",
+					"timeline",
+					"usb_topo",
+					"traffic",
+					"lock_safe_status",
+					"diag",
+					"info",
+					"signal",
+					"pdp",
+					"net",
+					"cell",
+					"lock",
+					"config",
+					"ports",
+					"sshfwd",
+					"imei_read",
+					"ping",
+					"events",
+					"task",
+					"task_submit",
+					"task_cancel"
+				],
+				"luci.fm350.sms": [
+					"list",
+					"storage",
+					"sms"
+				]
+			},
+			"uci": [
+				"fm350"
+			],
+			"file": {
+				"/usr/sbin/fm350d": [
+					"exec"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.fm350": [
+					"dial",
+					"hangup",
+					"at",
+					"lock_band",
+					"lock_cell",
+					"lock_safe",
+					"lock_confirm",
+					"lock_rollback",
+					"usb_reprobe",
+					"traffic_reset",
+					"webhook_test",
+					"rat",
+					"sim",
+					"cfun",
+					"usbmode",
+					"reboot",
+					"config",
+					"set",
+					"modexec",
+					"sshbootstrap",
+					"imei_backup",
+					"imei_write",
+					"ping",
+					"events",
+					"task",
+					"task_submit",
+					"task_cancel"
+				],
+				"luci.fm350.sms": [
+					"send",
+					"delete",
+					"storage",
+					"sms"
+				]
+			},
+			"uci": [
+				"fm350"
+			]
+		}
+	}
+}

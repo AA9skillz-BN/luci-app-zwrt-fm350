@@ -1,0 +1,539 @@
+'use strict';
+'require view';
+'require ui';
+'require zwrt-fm350.api as api';
+
+function isGsm7(str) {
+	return /^[\u0000-\u007f]*$/.test(String(str || ''));
+}
+
+function smsCounter(str) {
+	var s = String(str || '');
+	if (!s.length)
+		return { enc: 'GSM-7', len: 0, limit: 160, parts: 0 };
+	if (isGsm7(s)) {
+		var parts = s.length <= 160 ? 1 : Math.ceil(s.length / 153);
+		return { enc: 'GSM-7', len: s.length, limit: parts === 1 ? 160 : parts * 153, parts: parts };
+	}
+	var uparts = s.length <= 70 ? 1 : Math.ceil(s.length / 67);
+	return { enc: 'UCS2 (中文)', len: s.length, limit: uparts === 1 ? 70 : uparts * 67, parts: uparts };
+}
+
+function normalizeNumber(num) {
+	return String(num || '').trim() || '未知号码';
+}
+
+function buildThreads(entries) {
+	var map = {};
+	(entries || []).forEach(function(item) {
+		var num = normalizeNumber(item.number);
+		if (!map[num])
+			map[num] = { number: num, items: [], latestTime: '', latestText: '', otp: '' };
+		map[num].items.push(item);
+	});
+
+	var list = Object.keys(map).map(function(num) {
+		var t = map[num];
+		t.items.sort(function(a, b) {
+			var ta = String(a.time || '');
+			var tb = String(b.time || '');
+			if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
+			return Number(a.index || 0) - Number(b.index || 0);
+		});
+		var last = t.items[t.items.length - 1];
+		t.latestTime = last && last.time ? String(last.time) : '';
+		t.latestText = last && last.content ? String(last.content) : '';
+		for (var i = t.items.length - 1; i >= 0; i--) {
+			var code = api.extractOtp(t.items[i].content);
+			if (code) {
+				t.otp = code;
+				break;
+			}
+		}
+		return t;
+	});
+
+	list.sort(function(a, b) {
+		if (a.latestTime && b.latestTime && a.latestTime !== b.latestTime)
+			return a.latestTime > b.latestTime ? -1 : 1;
+		return b.items.length - a.items.length;
+	});
+	return list;
+}
+
+return view.extend({
+	load: function() {
+		api.loadCss();
+		return Promise.all([
+			api.sms('list'),
+			api.sms('get_smsc'),
+			api.config()
+		]);
+	},
+
+	render: function(initial) {
+		var self = this;
+		var smsRes = initial[0] || {};
+		var smscRes = initial[1] || {};
+		var cfg = (initial[2] && initial[2].ok && initial[2].config) ? initial[2].config : {};
+
+		var state = {
+			entries: (smsRes.ok && Array.isArray(smsRes.entries)) ? smsRes.entries : [],
+			storage: (smsRes.ok && smsRes.storage) ? smsRes.storage : null,
+			smscRaw: (smscRes.ok && smscRes.result) ? String(smscRes.result) : '',
+			selected: '',
+			composingNew: false,
+			archiveByNum: {}
+		};
+
+		var bannerEl = E('div', { 'class': 'zf-banner', 'style': 'display:none' });
+		function setBanner(msg, cls) {
+			if (!msg) {
+				bannerEl.style.display = 'none';
+				return;
+			}
+			bannerEl.className = 'zf-banner ' + (cls || '');
+			bannerEl.textContent = msg;
+			bannerEl.style.display = 'flex';
+		}
+
+		if (smsRes.ok === false && smsRes.error)
+			setBanner('短信列表读取失败：' + smsRes.error, 'is-warn');
+
+		/* ---- Top Summary & SMSC Bar ---- */
+		var storageText = E('span', { 'class': 'zf-mono' }, '—');
+		var storageFill = E('div', { 'class': 'zf-bar-fill', 'style': 'width:0%' });
+		var smscInput = E('input', { 'class': 'zf-input zf-mono', 'style': 'max-width:210px', 'placeholder': '+8613800100500' });
+
+		function parseSmsc(raw) {
+			var m = String(raw || '').match(/\+CSCA:\s*"([^"]+)"/);
+			return m ? m[1] : '';
+		}
+		smscInput.value = parseSmsc(state.smscRaw);
+
+		var btnRefreshSms = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '刷新短信');
+		var btnNewChat = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm zf-btn-primary' }, '+ 新建短信');
+		var btnSaveSmsc = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '保存短信中心');
+
+		var topBar = E('div', { 'class': 'zf-card' }, [
+			E('div', { 'class': 'zf-card-head', 'style': 'margin-bottom:10px' }, [
+				E('div', { 'class': 'zf-card-title-row' }, [
+					E('h3', { 'class': 'zf-card-title' }, '短信中心（PDU 双模 + 验证码识别）'),
+					E('span', { 'class': 'zf-pill is-brand' }, 'SIM 存储'),
+					storageText
+				]),
+				E('div', { 'class': 'zf-actions' }, [btnRefreshSms, btnNewChat])
+			]),
+			E('div', { 'class': 'zf-bar-track', 'style': 'margin-bottom:12px' }, [storageFill]),
+			E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px' }, [
+				E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
+					E('span', { 'style': 'font-size:12px;color:var(--zf-muted);font-weight:600' }, '短信中心 (SMSC)：'),
+					smscInput,
+					btnSaveSmsc
+				]),
+				E('span', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '提示：FM350 实机仅支持 SIM 卡 (SM) 存储；收到验证码会自动高亮并支持一键复制')
+			])
+		]);
+
+		/* ---- Split Conversation Layout ---- */
+		var threadListEl = E('div', { 'class': 'zf-sms-threads' });
+		var threadCountPill = E('span', { 'class': 'zf-pill' }, '0 个会话');
+		var chatTitleEl = E('strong', {}, '选择左侧会话或新建短信');
+		var chatSubEl = E('span', { 'class': 'zf-pill' }, '—');
+		var chatBodyEl = E('div', { 'class': 'zf-sms-chat' });
+
+		var toInput = E('input', { 'class': 'zf-input zf-mono', 'placeholder': '收件人号码（如 10001 / +86138...）' });
+		var msgInput = E('textarea', { 'class': 'zf-textarea', 'rows': 3, 'placeholder': '输入短信内容（自动识别 GSM-7 / 中文 UCS2 编码）…' });
+		var counterEl = E('span', { 'style': 'font-size:12px;color:var(--zf-muted)' }, 'GSM-7 · 0 / 160');
+		var btnSend = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary' }, '发送短信');
+		var btnClearThread = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm zf-btn-danger', 'style': 'display:none' }, '清空本会话 SIM 短信');
+
+		msgInput.addEventListener('input', function() {
+			var c = smsCounter(msgInput.value);
+			counterEl.textContent = c.enc + ' · ' + c.len + ' / ' + c.limit + (c.parts > 1 ? '（拆分为 ' + c.parts + ' 条，建议单条发送）' : '');
+		});
+
+		function renderStorage() {
+			if (!state.storage || !state.storage.total) {
+				storageText.textContent = state.entries.length + ' 条';
+				storageFill.style.width = '0%';
+				return;
+			}
+			var used = Number(state.storage.used || 0);
+			var total = Number(state.storage.total || 1);
+			var pct = Math.min(100, Math.round(used * 100 / total));
+			storageText.textContent = used + ' / ' + total + ' (' + pct + '%)';
+			storageFill.style.width = pct + '%';
+			storageFill.className = 'zf-bar-fill ' + (pct >= 85 ? 'is-err' : pct >= 65 ? 'is-warn' : 'is-ok');
+		}
+
+		function loadArchiveFor(num) {
+			if (!num || state.archiveByNum[num]) return;
+			api.sms('store_read', { number: num }).then(function(r) {
+				if (r && r.ok && Array.isArray(r.entries)) {
+					state.archiveByNum[num] = r.entries;
+					renderChat();
+				}
+			});
+		}
+
+		function renderAllThreads() {
+			renderStorage();
+			var threads = buildThreads(state.entries);
+			threadCountPill.textContent = threads.length + ' 个会话';
+			threadListEl.innerHTML = '';
+
+			if (!state.composingNew && !state.selected && threads.length)
+				state.selected = threads[0].number;
+
+			if (!threads.length) {
+				threadListEl.appendChild(E('div', { 'style': 'padding:18px 10px;text-align:center;color:var(--zf-muted);font-size:12.5px' }, 'SIM 卡暂无短信'));
+			} else {
+				threads.forEach(function(t) {
+					var active = !state.composingNew && state.selected === t.number;
+					var row = E('div', {
+						'class': 'zf-thread-item' + (active ? ' is-active' : ''),
+						'click': function() {
+							state.composingNew = false;
+							state.selected = t.number;
+							toInput.value = t.number;
+							loadArchiveFor(t.number);
+							renderAllThreads();
+						}
+					}, [
+						E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;gap:6px' }, [
+							E('strong', { 'class': 'zf-mono', 'style': 'font-size:13px' }, t.number),
+							E('span', { 'class': 'zf-pill' + (t.otp ? ' is-brand' : '') }, t.otp ? ('验证码 ' + t.otp) : (t.items.length + ' 条'))
+						]),
+						E('div', { 'class': 'zf-thread-preview' }, t.latestText || '（空内容）'),
+						E('div', { 'style': 'font-size:11px;color:var(--zf-muted)' }, t.latestTime || '无时间戳')
+					]);
+					threadListEl.appendChild(row);
+				});
+			}
+
+			if (state.selected && !state.composingNew)
+				loadArchiveFor(state.selected);
+			renderChat();
+		}
+
+		function renderChat() {
+			chatBodyEl.innerHTML = '';
+			if (state.composingNew || !state.selected) {
+				chatTitleEl.textContent = '新建短信';
+				chatSubEl.textContent = '填写号码与正文';
+				btnClearThread.style.display = 'none';
+				chatBodyEl.appendChild(E('div', { 'style': 'padding:28px 12px;text-align:center;color:var(--zf-muted)' }, '在下方输入收件人号码与正文即可发送 PDU 短信。'));
+				return;
+			}
+
+			var num = state.selected;
+			toInput.value = num;
+			var simItems = state.entries.filter(function(e) { return normalizeNumber(e.number) === num; });
+			var archived = (state.archiveByNum[num] || []).map(function(a) {
+				return {
+					index: null,
+					number: num,
+					content: a.content || '',
+					time: a.time || '',
+					direction: a.direction || 'sent',
+					archived: true
+				};
+			});
+
+			/* Merge SIM entries + local sent archive without duplicating identical content+time */
+			var seen = {};
+			var merged = [];
+			simItems.concat(archived).forEach(function(item) {
+				var key = (item.direction || '') + '|' + (item.time || '') + '|' + (item.content || '');
+				if (seen[key]) return;
+				seen[key] = true;
+				merged.push(item);
+			});
+			merged.sort(function(a, b) {
+				var ta = String(a.time || '');
+				var tb = String(b.time || '');
+				if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
+				return Number(a.index || 0) - Number(b.index || 0);
+			});
+
+			chatTitleEl.textContent = num;
+			chatSubEl.textContent = merged.length + ' 条消息';
+			btnClearThread.style.display = simItems.length ? '' : 'none';
+
+			if (!merged.length) {
+				chatBodyEl.appendChild(E('div', { 'style': 'padding:28px 12px;text-align:center;color:var(--zf-muted)' }, '当前会话暂无消息'));
+				return;
+			}
+
+			merged.forEach(function(m) {
+				var isSent = m.direction === 'sent';
+				var otp = !isSent ? api.extractOtp(m.content) : '';
+				var bubbleChildren = [
+					E('div', { 'style': 'white-space:pre-wrap;word-break:break-word' }, m.content || '（空内容）')
+				];
+				if (otp) {
+					var otpBtn = E('button', {
+						'type': 'button',
+						'class': 'zf-otp-pill zf-mono',
+						'click': function() { api.copyText(otp, otpBtn, '已复制 ' + otp); }
+					}, '验证码：' + otp + ' · 点击复制');
+					bubbleChildren.push(otpBtn);
+				}
+
+				var metaActions = [E('span', {}, (m.time || '未知时间') + (m.archived ? ' · 本地发件归档' : (' · SIM #' + m.index)))];
+				if (m.index != null) {
+					var delBtn = E('button', {
+						'type': 'button',
+						'class': 'zf-btn zf-btn-sm',
+						'style': 'padding:2px 7px;font-size:11px',
+						'click': function() {
+							api.confirmModal('删除 SIM 短信', '确定删除 SIM 槽位 #' + m.index + ' 的这条短信吗？', '删除后无法从 SIM 卡恢复。', '确认删除', true)
+								.then(function(ok) {
+									if (!ok) return;
+									return api.sms('delete', { indices: [Number(m.index)] }).then(function(r) {
+										if (r && r.ok) {
+											setBanner('已删除短信 #' + m.index, 'is-ok');
+											return refreshSms();
+										}
+										setBanner('删除失败：' + (r && r.error || '未知错误'), 'is-err');
+									});
+								});
+						}
+					}, '删除');
+					metaActions.push(delBtn);
+				}
+				bubbleChildren.push(E('div', { 'class': 'zf-bubble-meta' }, metaActions));
+
+				chatBodyEl.appendChild(E('div', { 'class': 'zf-bubble ' + (isSent ? 'is-sent' : 'is-recv') }, bubbleChildren));
+			});
+			chatBodyEl.scrollTop = chatBodyEl.scrollHeight;
+		}
+
+		function refreshSms() {
+			btnRefreshSms.disabled = true;
+			return api.sms('list').then(function(r) {
+				btnRefreshSms.disabled = false;
+				if (r && r.ok) {
+					state.entries = Array.isArray(r.entries) ? r.entries : [];
+					state.storage = r.storage || null;
+					renderAllThreads();
+				} else {
+					setBanner('刷新短信失败：' + (r && r.error || '未知错误'), 'is-err');
+				}
+			});
+		}
+
+		btnRefreshSms.addEventListener('click', refreshSms);
+		btnNewChat.addEventListener('click', function() {
+			state.composingNew = true;
+			state.selected = '';
+			toInput.value = '';
+			renderAllThreads();
+			toInput.focus();
+		});
+
+		btnSaveSmsc.addEventListener('click', function() {
+			var num = smscInput.value.trim();
+			if (!num) {
+				setBanner('请输入有效的短信中心号码（如 +8613800100500）', 'is-warn');
+				return;
+			}
+			btnSaveSmsc.disabled = true;
+			api.sms('set_smsc', { number: num }).then(function(r) {
+				btnSaveSmsc.disabled = false;
+				if (r && r.ok)
+					setBanner('短信中心号码已更新为 ' + num, 'is-ok');
+				else
+					setBanner('设置短信中心失败：' + (r && r.error || '未知错误'), 'is-err');
+			});
+		});
+
+		btnClearThread.addEventListener('click', function() {
+			var num = state.selected;
+			var indices = state.entries
+				.filter(function(e) { return normalizeNumber(e.number) === num && e.index != null; })
+				.map(function(e) { return Number(e.index); });
+			if (!indices.length) return;
+			api.confirmModal('清空会话 SIM 短信', '将从 SIM 卡删除与 ' + num + ' 关联的 ' + indices.length + ' 条短信。', '此操作不可撤销。', '全部删除', true)
+				.then(function(ok) {
+					if (!ok) return;
+					return api.sms('delete', { indices: indices }).then(function(r) {
+						if (r && r.ok) {
+							setBanner('已删除 ' + (r.deleted || 0) + ' 条短信', 'is-ok');
+							state.selected = '';
+							return refreshSms();
+						}
+						setBanner('批量删除失败：' + (r && r.error || '未知错误'), 'is-err');
+					});
+				});
+		});
+
+		btnSend.addEventListener('click', function() {
+			var dest = toInput.value.trim();
+			var text = msgInput.value.trim();
+			if (!dest || !text) {
+				setBanner('请填写收件人号码和短信内容', 'is-warn');
+				return;
+			}
+			btnSend.disabled = true;
+			setBanner('正在经 PDU 模式提交短信至模组…', '');
+			api.sms('send', { destination: dest, message: text, dedup_key: dest + '|' + Date.now() }).then(function(r) {
+				btnSend.disabled = false;
+				if (r && r.ok && r.outcome === 'accepted') {
+					msgInput.value = '';
+					counterEl.textContent = 'GSM-7 · 0 / 160';
+					state.composingNew = false;
+					state.selected = dest;
+					delete state.archiveByNum[dest];
+					setBanner('短信发送成功（' + (r.message || '模组已确认提交') + '）', 'is-ok');
+					loadArchiveFor(dest);
+					return refreshSms();
+				}
+				var msg = (r && (r.message || r.error)) || '发送失败';
+				setBanner('短信发送异常（' + (r && r.outcome ? r.outcome : 'error') + '）：' + msg, 'is-err');
+			});
+		});
+
+		var splitCard = E('div', { 'class': 'zf-sms-layout' }, [
+			E('div', { 'class': 'zf-subcard' }, [
+				E('div', { 'class': 'zf-subcard-head' }, [
+					E('strong', {}, '会话列表'),
+					threadCountPill
+				]),
+				E('div', { 'class': 'zf-subcard-body' }, [threadListEl])
+			]),
+			E('div', { 'class': 'zf-subcard' }, [
+				E('div', { 'class': 'zf-subcard-head' }, [
+					E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [chatTitleEl, chatSubEl]),
+					btnClearThread
+				]),
+				E('div', { 'class': 'zf-subcard-body' }, [chatBodyEl]),
+				E('div', { 'class': 'zf-subcard-foot', 'style': 'flex-direction:column;align-items:stretch;gap:8px' }, [
+					E('div', { 'class': 'zf-form-grid', 'style': 'grid-template-columns:1fr' }, [
+						toInput,
+						msgInput
+					]),
+					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' }, [
+						counterEl,
+						btnSend
+					])
+				])
+			])
+		]);
+
+		/* ---- Webhook SMS Forwarding Card ---- */
+		var whEnable = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_enable });
+		var whType = E('select', { 'class': 'zf-select' }, [
+			E('option', { 'value': 'feishu' }, '飞书机器人 (Feishu Webhook)'),
+			E('option', { 'value': 'wecom' }, '企业微信机器人 (WeCom Webhook)'),
+			E('option', { 'value': 'telegram' }, 'Telegram Bot API'),
+			E('option', { 'value': 'bark' }, 'Bark 推送 (iOS)'),
+			E('option', { 'value': 'custom' }, '自定义 JSON Webhook')
+		]);
+		whType.value = cfg.webhook_type || 'custom';
+
+		var whUrl = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.webhook_url || '', 'placeholder': 'https://open.feishu.cn/open-apis/bot/v2/hook/...' });
+		var whSecret = E('input', { 'type': 'password', 'class': 'zf-input zf-mono', 'value': cfg.webhook_secret || '', 'placeholder': '可选：Bearer Token / Telegram Chat ID' });
+		var whSecretLbl = E('label', {}, '附加参数 / Secret / Chat ID');
+
+		function updateWebhookHints() {
+			var t = whType.value;
+			if (t === 'feishu') {
+				whUrl.placeholder = 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx';
+				whSecretLbl.textContent = '飞书可选鉴权 Header（留空即可）';
+			} else if (t === 'wecom') {
+				whUrl.placeholder = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx';
+				whSecretLbl.textContent = '可选鉴权 Header（企业微信一般留空）';
+			} else if (t === 'telegram') {
+				whUrl.placeholder = 'https://api.telegram.org/bot<TOKEN>/sendMessage';
+				whSecretLbl.textContent = 'Telegram Chat ID（必填，如 123456789）';
+			} else if (t === 'bark') {
+				whUrl.placeholder = 'https://api.day.app/<YOUR_KEY>';
+				whSecretLbl.textContent = 'Bark 可选分组 / Token（留空即可）';
+			} else {
+				whUrl.placeholder = 'https://example.com/hook/sms';
+				whSecretLbl.textContent = '可选 Authorization Token（将以 Bearer 附带）';
+			}
+		}
+		whType.addEventListener('change', updateWebhookHints);
+		updateWebhookHints();
+
+		var btnSaveWh = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary' }, '保存转发配置');
+		var btnTestWh = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-ok' }, '发送测试推送');
+
+		btnSaveWh.addEventListener('click', function() {
+			btnSaveWh.disabled = true;
+			api.setBatch([
+				['webhook_enable', whEnable.checked ? '1' : '0'],
+				['webhook_type', whType.value],
+				['webhook_url', whUrl.value.trim()],
+				['webhook_secret', whSecret.value.trim()]
+			]).then(function(r) {
+				btnSaveWh.disabled = false;
+				if (r && r.ok !== false)
+					setBanner('短信 Webhook 自动转发配置已保存（守护进程每 60 秒自动巡检新短信并去重推送）', 'is-ok');
+				else
+					setBanner('保存转发配置失败：' + (r && r.error || '未知错误'), 'is-err');
+			});
+		});
+
+		btnTestWh.addEventListener('click', function() {
+			btnTestWh.disabled = true;
+			setBanner('正在先保存配置并发送测试 Webhook 推送…', '');
+			api.setBatch([
+				['webhook_enable', whEnable.checked ? '1' : '0'],
+				['webhook_type', whType.value],
+				['webhook_url', whUrl.value.trim()],
+				['webhook_secret', whSecret.value.trim()]
+			]).then(function(sr) {
+				if (!sr || sr.ok === false) return sr;
+				return api.webhookTest();
+			}).then(function(r) {
+				btnTestWh.disabled = false;
+				if (r && r.ok)
+					setBanner('测试推送成功：' + (r.response || r.message || '目标服务器已接收'), 'is-ok');
+				else
+					setBanner('测试推送失败：' + (r && r.error || '未知错误'), 'is-err');
+			});
+		});
+
+		var webhookCard = E('div', { 'class': 'zf-subcard' }, [
+			E('div', { 'class': 'zf-subcard-head' }, [
+				E('strong', {}, '新短信自动转发（Webhook 推送引擎）'),
+				E('span', { 'class': 'zf-pill ' + (cfg.webhook_enable ? 'is-ok' : '') }, cfg.webhook_enable ? '已开启' : '未开启')
+			]),
+			E('div', { 'class': 'zf-subcard-body' }, [
+				E('div', { 'class': 'zf-toggle-row' }, [
+					E('div', {}, [
+						E('div', { 'style': 'font-weight:600' }, '启用新短信自动推送'),
+						E('div', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '守护进程每 60 秒比对 SIM 新收短信，首次启用只记录基线不补发历史短信，并自动提取验证码高亮发送')
+					]),
+					api.makeToggle(whEnable)
+				]),
+				E('div', { 'class': 'zf-form-grid' }, [
+					E('div', { 'class': 'zf-field' }, [E('label', {}, '推送通道类型'), whType]),
+					E('div', { 'class': 'zf-field' }, [whSecretLbl, whSecret]),
+					E('div', { 'class': 'zf-field', 'style': 'grid-column:1 / -1' }, [E('label', {}, 'Webhook URL'), whUrl])
+				])
+			]),
+			E('div', { 'class': 'zf-subcard-foot' }, [
+				E('span', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '脱敏导出与诊断日志不会泄露 Webhook 密钥'),
+				E('div', { 'class': 'zf-actions' }, [btnTestWh, btnSaveWh])
+			])
+		]);
+
+		renderAllThreads();
+
+		return E('div', { 'class': 'zf-page' }, [
+			bannerEl,
+			topBar,
+			splitCard,
+			webhookCard
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});

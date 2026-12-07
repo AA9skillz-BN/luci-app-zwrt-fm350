@@ -1,0 +1,56 @@
+{
+	"admin/modem": {
+		"title": "移动网络",
+		"order": 25,
+		"action": {
+			"type": "firstchild"
+		}
+	},
+
+	"admin/modem/fm350": {
+		"title": "ZWRT 5G 模组",
+		"order": 10,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-fm350" ]
+		}
+	},
+
+	"admin/modem/fm350/overview": {
+		"title": "概览与射频",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fm350/overview"
+		}
+	},
+
+	"admin/modem/fm350/dial": {
+		"title": "拨号与锁频",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fm350/dial"
+		}
+	},
+
+	"admin/modem/fm350/sms": {
+		"title": "短信与推送",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fm350/sms"
+		}
+	},
+
+	"admin/modem/fm350/diag": {
+		"title": "诊断与 AT",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "zwrt-fm350/diag"
+		}
+	}
+}

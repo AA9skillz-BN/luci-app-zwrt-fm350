@@ -1,0 +1,443 @@
+'use strict';
+'require view';
+'require poll';
+'require zwrt-fm350.api as api';
+
+var NR_BANDS = [
+	{ code: '501', label: 'n1 (2100)' },
+	{ code: '503', label: 'n3 (1800)' },
+	{ code: '508', label: 'n8 (900)' },
+	{ code: '5028', label: 'n28 (700)' },
+	{ code: '5041', label: 'n41 (2600)' },
+	{ code: '5077', label: 'n77 (3700)' },
+	{ code: '5078', label: 'n78 (3500)' },
+	{ code: '5079', label: 'n79 (4900)' }
+];
+
+var LTE_BANDS = [
+	{ code: '101', label: 'B1' },
+	{ code: '103', label: 'B3' },
+	{ code: '105', label: 'B5' },
+	{ code: '108', label: 'B8' },
+	{ code: '134', label: 'B34' },
+	{ code: '138', label: 'B38' },
+	{ code: '139', label: 'B39' },
+	{ code: '140', label: 'B40' },
+	{ code: '141', label: 'B41' }
+];
+
+return view.extend({
+	load: function() {
+		return Promise.all([
+			api.config(),
+			api.lockStatus(),
+			api.lockSafeStatus(),
+			api.traffic(),
+			api.status(false)
+		]);
+	},
+
+	render: function(loaded) {
+		api.loadCss();
+
+		var cfg = (loaded[0] && loaded[0].config) || {};
+		var lockRaw = (loaded[1] && loaded[1].lock) || [];
+		var safeSt = (loaded[2] && loaded[2].safe_lock) || { pending: false };
+		var tr = (loaded[3] && loaded[3].traffic) || {};
+		var curSig = (loaded[4] && loaded[4].status && loaded[4].status.signal) || {};
+
+		var notice = E('div', { 'class': 'zf-banner', 'style': 'display:none' }, '');
+		var safeBanner = E('div', { 'class': 'zf-banner is-warn', 'style': 'display:none' }, '');
+
+		function showNotice(msg, kind) {
+			notice.style.display = 'flex';
+			notice.className = 'zf-banner ' + (kind === 'err' ? 'is-err' : (kind === 'warn' ? 'is-warn' : 'is-ok'));
+			notice.textContent = msg;
+		}
+
+		function renderSafeBanner(sl) {
+			safeSt = sl || { pending: false };
+			if (!safeSt.pending) {
+				safeBanner.style.display = 'none';
+				return;
+			}
+			safeBanner.innerHTML = '';
+			safeBanner.style.display = 'flex';
+			safeBanner.appendChild(E('span', {},
+				'🛡️ 安全锁频护栏运行中（' + safeSt.kind + ': ' + safeSt.target + '）：将在 ' + safeSt.remaining_secs + ' 秒后自动回滚！'));
+			safeBanner.appendChild(E('div', { 'style': 'display:flex;gap:8px' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'zf-btn zf-btn-ok zf-btn-sm',
+					'click': function() {
+						api.lockConfirm().then(function(r) {
+							renderSafeBanner(r && r.safe_lock);
+							showNotice('✓ 已确认当前锁频/锁小区生效，自动回滚已取消。', 'ok');
+						});
+					}
+				}, '确认生效'),
+				E('button', {
+					'type': 'button',
+					'class': 'zf-btn zf-btn-danger zf-btn-sm',
+					'click': function() {
+						api.lockRollback().then(function(r) {
+							renderSafeBanner(r && r.safe_lock);
+							showNotice('已手动回滚至默认自动选频/解锁状态。', 'warn');
+						});
+					}
+				}, '立即回滚')
+			]));
+		}
+
+		/* ---- Card 1: Dial & Network Settings ---- */
+		var inpApn = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.apn || 'CTNET', 'placeholder': '如 CTNET / CMNET / 3GNET' });
+		var selPdp = E('select', { 'class': 'zf-select' }, ['IPV4V6', 'IP', 'IPV6'].map(function(v) {
+			return E('option', { 'value': v, 'selected': (cfg.pdp_type || 'IPV4V6') === v ? 'selected' : null }, v);
+		}));
+		var inpCid = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '1', 'max': '16', 'value': String(cfg.cid || 2) });
+		var selAuth = E('select', { 'class': 'zf-select' }, [
+			['none', '无鉴权 (none)'], ['pap', 'PAP'], ['chap', 'CHAP'], ['both', 'PAP + CHAP']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': (cfg.auth || 'none') === p[0] ? 'selected' : null }, p[1]);
+		}));
+		var inpUser = E('input', { 'class': 'zf-input', 'value': cfg.username || '', 'placeholder': '可选' });
+		var inpPass = E('input', { 'class': 'zf-input', 'type': 'password', 'value': cfg.password || '', 'placeholder': '可选' });
+		var selV6Mode = E('select', { 'class': 'zf-select' }, [
+			['dhcpv6', 'DHCPv6 (推荐)'], ['ra', 'SLAAC / RA'], ['static', '静态 /128'], ['off', '关闭 IPv6']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': (cfg.v6_mode || 'dhcpv6') === p[0] ? 'selected' : null }, p[1]);
+		}));
+		var selUnbound = E('select', { 'class': 'zf-select' }, [
+			['auto', '自动 (先等 atproxy 再回落)'],
+			['legacy', '原厂固件直连 (推荐 29.23.17)'],
+			['assisted', '改版固件托管 (F27 atproxy)']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': (cfg.unbound_policy || 'auto') === p[0] ? 'selected' : null }, p[1]);
+		}));
+		var inpDns4A = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_primary || '119.29.29.29' });
+		var inpDns4B = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_secondary || '223.5.5.5' });
+
+		var chkAutoDial = E('input', { 'type': 'checkbox', 'checked': cfg.auto_dial !== false ? 'checked' : null });
+		var chkIpv6 = E('input', { 'type': 'checkbox', 'checked': cfg.ipv6 ? 'checked' : null });
+		var chkDnsForce = E('input', { 'type': 'checkbox', 'checked': cfg.dns_force !== false ? 'checked' : null });
+		var chkNetGuard = E('input', { 'type': 'checkbox', 'checked': cfg.net_guard !== false ? 'checked' : null });
+		var chkBootRec = E('input', { 'type': 'checkbox', 'checked': cfg.boot_recovery !== false ? 'checked' : null });
+
+		var btnSaveDial = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary zf-btn-sm' }, '保存拨号配置');
+		var btnSaveAndDial = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-ok zf-btn-sm' }, '保存并立即重拨');
+
+		function saveDialConfig(andRedial) {
+			btnSaveDial.disabled = true;
+			btnSaveAndDial.disabled = true;
+			var pairs = [
+				['apn', inpApn.value.trim()],
+				['pdp_type', selPdp.value],
+				['cid', inpCid.value.trim() || '2'],
+				['auth', selAuth.value],
+				['username', inpUser.value],
+				['password', inpPass.value],
+				['v6_mode', selV6Mode.value],
+				['unbound_policy', selUnbound.value],
+				['dns4_primary', inpDns4A.value.trim()],
+				['dns4_secondary', inpDns4B.value.trim()],
+				['auto_dial', chkAutoDial.checked ? '1' : '0'],
+				['ipv6', chkIpv6.checked ? '1' : '0'],
+				['dns_force', chkDnsForce.checked ? '1' : '0'],
+				['net_guard', chkNetGuard.checked ? '1' : '0'],
+				['boot_recovery', chkBootRec.checked ? '1' : '0']
+			];
+			api.setBatch(pairs).then(function(r) {
+				if (!r || !r.ok) {
+					showNotice('保存失败：' + ((r && r.error) || '未知错误'), 'err');
+					return;
+				}
+				if (andRedial) {
+					showNotice('配置已保存，正在重新拨号…', 'warn');
+					return api.dial('').then(function(dr) {
+						if (dr && dr.ok) showNotice('✓ 配置已保存并重拨成功。', 'ok');
+						else showNotice('配置已保存，但重拨失败：' + ((dr && dr.error) || '请检查信号'), 'err');
+					});
+				}
+				showNotice('✓ 拨号与自愈配置已保存。', 'ok');
+			}).finally(function() {
+				btnSaveDial.disabled = false;
+				btnSaveAndDial.disabled = false;
+			});
+		}
+
+		btnSaveDial.addEventListener('click', function() { saveDialConfig(false); });
+		btnSaveAndDial.addEventListener('click', function() { saveDialConfig(true); });
+
+		var dialCard = E('div', { 'class': 'zf-card' }, [
+			E('div', { 'class': 'zf-card-head' }, [
+				E('div', { 'class': 'zf-card-title-row' }, [
+					E('h3', { 'class': 'zf-card-title' }, '拨号参数与断网自愈'),
+					E('span', { 'class': 'zf-pill' }, '/etc/config/fm350')
+				]),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [btnSaveDial, btnSaveAndDial])
+			]),
+			E('div', { 'class': 'zf-grid-2' }, [
+				E('div', { 'class': 'zf-subcard' }, [
+					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, 'APN 与 PDP 承载'), E('span', { 'class': 'zf-pill' }, '避开 IMS')]),
+					E('div', { 'class': 'zf-subcard-body' }, [
+						E('div', { 'class': 'zf-form-grid' }, [
+							E('div', { 'class': 'zf-field' }, [E('label', {}, 'APN 接入点'), inpApn]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, 'PDP 类型'), selPdp]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '数据承载 CID (通常为 2)'), inpCid]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '鉴权方式'), selAuth]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '用户名'), inpUser]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '密码'), inpPass])
+						])
+					])
+				]),
+				E('div', { 'class': 'zf-subcard' }, [
+					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, 'DNS、IPv6 与自愈守护'), E('span', { 'class': 'zf-pill is-ok' }, '5702 免疫')]),
+					E('div', { 'class': 'zf-subcard-body' }, [
+						E('div', { 'class': 'zf-form-grid' }, [
+							E('div', { 'class': 'zf-field' }, [E('label', {}, 'IPv6 模式'), selV6Mode]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '未绑定自愈策略'), selUnbound]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 1 (IPv4)'), inpDns4A]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 2 (IPv4)'), inpDns4B])
+						]),
+						E('div', { 'class': 'zf-toggle-row' }, [E('span', {}, '自动拨号 & 开机 5702 射频重建'), E('div', { 'style': 'display:flex;gap:10px;align-items:center' }, [api.makeToggle(chkAutoDial), api.makeToggle(chkBootRec)])]),
+						E('div', { 'class': 'zf-toggle-row' }, [E('span', {}, '启用 IPv6 / 强制公共 DNS / 断网保活'), E('div', { 'style': 'display:flex;gap:10px;align-items:center' }, [api.makeToggle(chkIpv6), api.makeToggle(chkDnsForce), api.makeToggle(chkNetGuard)])])
+					])
+				])
+			])
+		]);
+
+		/* ---- Card 2: Visual 5G/4G Band Lock Matrix with 60s Safe Rollback ---- */
+		var selectedBands = {};
+		var selRat = E('select', { 'class': 'zf-select' }, [
+			['10', '10 · 全自动选网 (Automatic)'],
+			['20', '20 · 5G + 4G + 3G 三模全开'],
+			['17', '17 · 5G NR + 4G LTE 双模'],
+			['14', '14 · 仅 5G NR (SA)'],
+			['2', '2 · 仅 4G LTE']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': p[0] === '17' ? 'selected' : null }, p[1]);
+		}));
+		var selPref = E('select', { 'class': 'zf-select' }, [
+			['6', 'NR (5G) 优先'],
+			['3', 'LTE (4G) 优先'],
+			['', '不指定']
+		].map(function(p) {
+			return E('option', { 'value': p[0] }, p[1]);
+		}));
+		var inpSafeSecs = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '0', 'max': '300', 'value': String(cfg.safe_lock_secs != null ? cfg.safe_lock_secs : 60) });
+		var lockPairs = Array.isArray(lockRaw)
+			? lockRaw
+			: (lockRaw && typeof lockRaw === 'object'
+				? Object.keys(lockRaw).map(function(k) { return [k, lockRaw[k]]; })
+				: []);
+		var lockEcho = E('div', { 'class': 'zf-mono', 'style': 'font-size:11.5px;color:var(--zf-muted);word-break:break-all' },
+			lockPairs.map(function(pair) { return pair[0] + ': ' + String(pair[1] || '').replace(/\n/g, ' '); }).join(' | ') || '—');
+
+		function makeBandMatrix(items) {
+			return E('div', { 'class': 'zf-band-grid' }, items.map(function(b) {
+				var el = E('button', { 'type': 'button', 'class': 'zf-band-chip zf-mono' }, b.label);
+				el.addEventListener('click', function() {
+					if (selectedBands[b.code]) {
+						delete selectedBands[b.code];
+						el.classList.remove('is-on');
+					} else {
+						selectedBands[b.code] = true;
+						el.classList.add('is-on');
+					}
+				});
+				return el;
+			}));
+		}
+
+		var btnApplyBand = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary zf-btn-sm' }, '🛡️ 应用安全锁频');
+		var btnResetBand = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '恢复全频自动 (AT+GTACT=10)');
+
+		btnApplyBand.addEventListener('click', function() {
+			var rat = selRat.value;
+			var p1 = selPref.value;
+			var p2 = '';
+			if (rat === '20') {
+				p1 = p1 || '6';
+				p2 = p1 === '6' ? '3' : '6';
+			} else if (rat === '14' && p1 === '3') {
+				p1 = '6';
+			} else if (rat === '2' && p1 === '6') {
+				p1 = '3';
+			} else if (rat === '10') {
+				p1 = '';
+			}
+			var bands = Object.keys(selectedBands);
+			var args = bands.length > 0 ? [rat, p1, p2].concat(bands) : (p1 ? [rat, p1] : [rat]);
+			var secs = Math.max(0, Math.min(300, Number(inpSafeSecs.value || 60)));
+			api.confirmModal(
+				'确认下发安全锁频',
+				'将执行 AT+GTACT=' + args.join(',') + '（会短暂执行 CFUN=0→1 断网重注册）。',
+				secs > 0 ? ('已启用 ' + secs + ' 秒安全回滚：若锁频后失联或超时未确认，模组将自动恢复全频自动模式。') : '警告：安全回滚时长已设为 0，锁错频段需手动恢复！',
+				'立即下发',
+				false
+			).then(function(ok) {
+				if (!ok) return;
+				btnApplyBand.disabled = true;
+				api.lockSafe('band', args.join(','), secs).then(function(r) {
+					btnApplyBand.disabled = false;
+					if (r && r.ok) {
+						renderSafeBanner(r.safe_lock);
+						showNotice('✓ 锁频命令已下发：AT+GTACT=' + args.join(','), 'ok');
+					} else {
+						showNotice('锁频失败：' + ((r && r.error) || '未知错误'), 'err');
+					}
+				});
+			});
+		});
+
+		btnResetBand.addEventListener('click', function() {
+			api.lockSafe('band', '10', 0).then(function(r) {
+				if (r && r.ok) {
+					renderSafeBanner(r.safe_lock);
+					showNotice('✓ 已恢复模组全频段自动选网 (AT+GTACT=10)。', 'ok');
+				} else {
+					showNotice('恢复失败：' + ((r && r.error) || '未知错误'), 'err');
+				}
+			});
+		});
+
+		/* ---- Card 3: Cell Lock (PCI/ARFCN) & Traffic Quota ---- */
+		var inpCellRat = E('select', { 'class': 'zf-select' }, [
+			['11', '5G NR (11)'], ['7', '4G LTE (7)']
+		].map(function(p) { return E('option', { 'value': p[0] }, p[1]); }));
+		var inpCellArfcn = E('input', { 'class': 'zf-input zf-mono', 'placeholder': '如 428910 / 627264', 'value': curSig.arfcn || '' });
+		var inpCellPci = E('input', { 'class': 'zf-input zf-mono', 'placeholder': '如 812', 'value': curSig.pci || '' });
+		var btnLockCell = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary zf-btn-sm' }, '🛡️ 安全锁小区');
+		var btnUnlockCell = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '解除小区锁定');
+
+		btnLockCell.addEventListener('click', function() {
+			var arfcn = inpCellArfcn.value.trim();
+			var pci = inpCellPci.value.trim();
+			if (!arfcn || !pci) {
+				showNotice('请填写 ARFCN 频点与 PCI 物理小区号。', 'warn');
+				return;
+			}
+			var args = ['1', inpCellRat.value, '0', arfcn, pci].join(',');
+			var secs = Math.max(0, Math.min(300, Number(inpSafeSecs.value || 60)));
+			api.lockSafe('cell', args, secs).then(function(r) {
+				if (r && r.ok) {
+					renderSafeBanner(r.safe_lock);
+					showNotice('✓ 锁小区指令已下发（' + args + '）。', 'ok');
+				} else {
+					showNotice('锁小区失败：' + ((r && r.error) || '未知错误'), 'err');
+				}
+			});
+		});
+
+		btnUnlockCell.addEventListener('click', function() {
+			api.lockSafe('cell', '0', 0).then(function(r) {
+				if (r && r.ok) {
+					renderSafeBanner(r.safe_lock);
+					showNotice('✓ 已解除小区锁定 (AT+EMMCHLCK=0)。', 'ok');
+				} else {
+					showNotice('解锁失败：' + ((r && r.error) || '未知错误'), 'err');
+				}
+			});
+		});
+
+		var inpBillDay = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '1', 'max': '31', 'value': String(cfg.billing_day || 1) });
+		var inpQuotaGb = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '0', 'max': '100000', 'value': String(cfg.quota_gb || 0) });
+		var trSummary = E('div', { 'class': 'zf-kv-list' }, [
+			E('div', { 'class': 'zf-kv' }, [E('span', { 'class': 'zf-kv-k' }, '今日下行 / 上行'), E('span', { 'class': 'zf-kv-v zf-mono' }, api.fmtBytes(tr.today_rx) + ' / ' + api.fmtBytes(tr.today_tx))]),
+			E('div', { 'class': 'zf-kv' }, [E('span', { 'class': 'zf-kv-k' }, '本账期累计'), E('span', { 'class': 'zf-kv-v zf-mono' }, api.fmtBytes(tr.month_bytes) + ' (' + (tr.cycle_key || '—') + ')')])
+		]);
+		var btnSaveBill = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary zf-btn-sm' }, '保存账单设置');
+		var btnResetTraffic = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-danger zf-btn-sm' }, '清零流量计数');
+
+		btnSaveBill.addEventListener('click', function() {
+			api.setBatch([
+				['billing_day', inpBillDay.value.trim() || '1'],
+				['quota_gb', inpQuotaGb.value.trim() || '0'],
+				['safe_lock_secs', inpSafeSecs.value.trim() || '60']
+			]).then(function(r) {
+				if (r && r.ok) showNotice('✓ 账单与安全锁频超时配置已保存。', 'ok');
+				else showNotice('保存失败：' + ((r && r.error) || '未知错误'), 'err');
+			});
+		});
+
+		btnResetTraffic.addEventListener('click', function() {
+			api.confirmModal('确认清零流量统计', '将重置今日与本账期的持久化流量统计（不影响运营商实际账单）。', '', '确认清零', true)
+				.then(function(ok) {
+					if (!ok) return;
+					api.trafficReset().then(function() { showNotice('✓ 已清零蜂窝流量统计。', 'ok'); });
+				});
+		});
+
+		var bandCard = E('div', { 'class': 'zf-card' }, [
+			E('div', { 'class': 'zf-card-head' }, [
+				E('div', { 'class': 'zf-card-title-row' }, [
+					E('h3', { 'class': 'zf-card-title' }, '可视化 5G / 4G 安全锁频矩阵'),
+					E('span', { 'class': 'zf-pill is-ok' }, '60s 防失联自动回滚')
+				]),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [btnResetBand, btnApplyBand])
+			]),
+			E('div', { 'class': 'zf-form-grid', 'style': 'margin-bottom:12px' }, [
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '目标网络制式 (<rat>)'), selRat]),
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '优先制式 (<PreferredAct>)'), selPref]),
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '安全回滚倒计时（秒，0=关闭）'), inpSafeSecs]),
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '当前模组回读状态'), lockEcho])
+			]),
+			E('div', { 'class': 'zf-grid-2' }, [
+				E('div', { 'class': 'zf-subcard' }, [
+					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, '5G NR 频段（多选，留空=不锁频）'), E('span', { 'class': 'zf-pill is-brand' }, 'SA/NSA')]),
+					E('div', { 'class': 'zf-subcard-body' }, [makeBandMatrix(NR_BANDS)])
+				]),
+				E('div', { 'class': 'zf-subcard' }, [
+					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, '4G LTE 频段（多选，留空=不锁频）'), E('span', { 'class': 'zf-pill' }, 'E-UTRA')]),
+					E('div', { 'class': 'zf-subcard-body' }, [makeBandMatrix(LTE_BANDS)])
+				])
+			])
+		]);
+
+		var lowerGrid = E('div', { 'class': 'zf-grid-2' }, [
+			E('div', { 'class': 'zf-card' }, [
+				E('div', { 'class': 'zf-card-head' }, [
+					E('h3', { 'class': 'zf-card-title' }, '物理小区锁定 (PCI / ARFCN)'),
+					E('div', { 'style': 'display:flex;gap:6px' }, [btnUnlockCell, btnLockCell])
+				]),
+				E('div', { 'class': 'zf-form-grid' }, [
+					E('div', { 'class': 'zf-field' }, [E('label', {}, '小区制式'), inpCellRat]),
+					E('div', { 'class': 'zf-field' }, [E('label', {}, 'ARFCN 频点'), inpCellArfcn]),
+					E('div', { 'class': 'zf-field' }, [E('label', {}, 'PCI 物理小区 ID'), inpCellPci])
+				])
+			]),
+			E('div', { 'class': 'zf-card' }, [
+				E('div', { 'class': 'zf-card-head' }, [
+					E('h3', { 'class': 'zf-card-title' }, '蜂窝流量账单与配额'),
+					E('div', { 'style': 'display:flex;gap:6px' }, [btnResetTraffic, btnSaveBill])
+				]),
+				E('div', { 'class': 'zf-form-grid', 'style': 'margin-bottom:10px' }, [
+					E('div', { 'class': 'zf-field' }, [E('label', {}, '每月结算日 (1-31)'), inpBillDay]),
+					E('div', { 'class': 'zf-field' }, [E('label', {}, '月流量预警配额 (GB, 0=不限)'), inpQuotaGb])
+				]),
+				trSummary
+			])
+		]);
+
+		renderSafeBanner(safeSt);
+		poll.add(function() {
+			if (safeSt && safeSt.pending) {
+				return api.lockSafeStatus().then(function(r) {
+					if (r && r.ok) renderSafeBanner(r.safe_lock);
+				});
+			}
+		}, 2);
+
+		return E('div', { 'class': 'zf-page' }, [
+			notice,
+			safeBanner,
+			dialCard,
+			bandCard,
+			lowerGrid
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});

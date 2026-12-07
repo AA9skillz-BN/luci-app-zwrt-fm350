@@ -1,0 +1,50 @@
+[package]
+name = "fm350d"
+version = "1.2.0"
+edition = "2021"
+description = "Fibocom FM350 modem daemon / CLI for luci-app-fm350"
+license = "GPL-3.0-only"
+
+# 产物必须是一个静态二进制：模块拆分只在源码层，不拆 crate、不加依赖。
+# lib 与 bin 共用同一份实现（bin 只转发到 lib），测试可覆盖全部代码。
+[lib]
+name = "fm350d"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fm350d"
+path = "src/main.rs"
+
+[dependencies]
+# serialport 的默认特性只有 libudev，且仅服务于它自带的 available_ports()
+# 端口枚举。本项目端口枚举走 at::port 自己的 sysfs 扫描（/sys/class/tty +
+# /dev + /dev/serial/by-*），从不调用该枚举 API，因此显式关闭默认特性：
+# 移除了 pkg-config / libudev 系统库依赖（OpenWrt musl 与精简系统通常没有
+# libudev），open/read/write/timeout/exclusive 等核心 API 不受影响。
+serialport = { version = "4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+# 异步运行时：API 服务器（每连接 task + 非阻塞 accept）、巡检定时器与
+# 请求超时预算全部事件驱动。feature 按需裁剪：
+#   rt      current_thread 运行时（单线程事件循环即可，重活都在阻塞池/AT 线程）
+#   net     TcpListener / TcpStream
+#   time    tokio::time::{sleep, timeout}（请求预算、巡检周期）
+#   sync    oneshot（AT 邮箱的应答回执）
+#   io-util AsyncReadExt / AsyncWriteExt（报文读写）
+# 不引入 rt-multi-thread / macros / signal：事件循环只跑 accept + 定时器，
+# 单线程足够；运行时手动构建，不用宏；SIGTERM 交给 procd 直接杀。
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "net",
+    "time",
+    "sync",
+    "io-util",
+    "signal",
+] }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+strip = true

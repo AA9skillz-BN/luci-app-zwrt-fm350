@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# Optional FM350 USB 2.0 compatibility workaround (disabled by default: fm350.main.usb2_compat=0).
+# Only acts when explicitly enabled AND a verified FM350 USB device sits on the USB3 port.
+
+START=90
+
+fm350_vid_pid_ok() {
+	local dev="$1" v p
+	[ -f "$dev/idVendor" ] && [ -f "$dev/idProduct" ] || return 1
+	v=$(tr 'A-Z' 'a-z' < "$dev/idVendor" 2>/dev/null)
+	p=$(tr 'A-Z' 'a-z' < "$dev/idProduct" 2>/dev/null)
+	case "$v:$p" in
+		2cb7:*|0e8d:7125|0e8d:7126|0e8d:7127) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+start() {
+	[ "$(uci -q get fm350.main.usb2_compat)" = "1" ] || return 0
+	if /etc/init.d/fm350d status >/dev/null 2>&1; then
+		logger -t fm350-usb-compat 'Dial daemon already running; USB 2.0 compat applies on next boot'
+		return 0
+	fi
+	local port="/sys/bus/usb/devices/usb2/2-0:1.0/usb2-port1"
+	local dev="/sys/bus/usb/devices/2-1"
+	[ -w "$port/disable" ] || return 0
+	if [ -f "$dev/idVendor" ] && ! fm350_vid_pid_ok "$dev"; then
+		logger -t fm350-usb-compat 'Non-FM350 USB device present on usb2-port1; skipping'
+		return 0
+	fi
+	printf '1\n' > "$port/disable" 2>/dev/null || return 1
+	logger -t fm350-usb-compat 'Applied user-enabled FM350 USB 2.0 compatibility before fm350d'
+}
