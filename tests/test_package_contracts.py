@@ -106,10 +106,21 @@ class PackageContractTests(unittest.TestCase):
         content = uc.read_text(encoding="utf-8")
         for key in ["'summary':", "'rf_history':", "'timeline':", "'usb_topo':", "'usb_reprobe':", "'traffic':", "'lock_safe':", "'webhook_test':", "'diag':"]:
             self.assertIn(key, content)
+        # Non-blocking SWR cache contracts & ucode POSIX regex hygiene
+        self.assertIn("CACHE_TTL = 25", content)
+        self.assertIn("CACHE_STALE_MAX", content)
+        self.assertIn("function bg_refresh(", content)
+        self.assertIn("fs.rename(", content)
+        self.assertNotIn("(?:", content, "ucode uses POSIX ERE; PCRE non-capturing groups fail at runtime")
         ucode_bin = shutil.which("ucode")
         if ucode_bin:
             proc = subprocess.run([ucode_bin, "-c", str(uc)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"ucode syntax error: {proc.stderr}")
+
+    def test_overview_swr_cache_is_safe(self):
+        ov = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
+        self.assertIn("zwrt_fm350_overview_v1", ov)
+        self.assertIn("typeof sessionStorage", ov)
 
     def test_license_and_cargo_lock_present(self):
         self.assertTrue((ROOT / "LICENSE").is_file())

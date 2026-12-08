@@ -47,9 +47,14 @@ import * as uci from 'uci';
 
 const PID_FILE = '/var/run/fm350d.pid';
 
-/* 读缓存目录与 TTL（秒）。轮询类读端点在 TTL 内直接回缓存，
- * 不 fork、不碰串口。TTL 取 6 s：小于 LuCI 常见轮询间隔的 2 倍。 */
-const CACHE_TTL = 6;
+/* 读缓存目录与 TTL（秒）：
+ *   - age <= CACHE_TTL (25s)：直接零 fork 返回缓存；
+ *   - CACHE_TTL < age <= CACHE_STALE_MAX (300s)：立即返回缓存（<2ms，绝不阻塞 rpcd），
+ *     同时在后台脱管子进程中刷新缓存（Stale-While-Revalidate），附带锁文件防并发风暴；
+ *   - 超过 CACHE_STALE_MAX 或传 fresh='1'：同步走后端获取最新值。 */
+const CACHE_TTL = 25;
+const CACHE_STALE_MAX = 300;
+const BG_LOCK_TTL = 15;
 const CACHE_DIR = '/tmp';
 
 /* 兜底超时（秒）：读类必须大于后端 daemon 的读类预算（api::budget READ=10s）、
@@ -286,8 +291,8 @@ function cache_key_ok(key) {
 	return length(key) <= 40 && match(key, /^[a-zA-Z0-9_.-]+$/) != null;
 }
 
-/* 读缓存：命中返回 { ok, raw }，未命中/过期/损坏返回 null。 */
-function cache_get(key) {
+/* 读缓存条目：返回 { age, raw }，未命中/损坏返回 null。 */
+function cache_read_entry(key) {
 	if (!cache_key_ok(key))
 		return null;
 	let txt = fs.readfile(CACHE_DIR + '/fm350.cache.' + key);
@@ -301,19 +306,88 @@ function cache_get(key) {
 	if (m == null)
 		return null;
 	let ts = 0 + m[0];
-	if (time() - ts > CACHE_TTL)
+	let age = time() - ts;
+	if (age < 0)
+		age = 0;
+	let raw = substr(s, nl + 1);
+	if (length(raw) == 0 || substr(raw, 0, 1) != '{')
 		return null;
-	return { ok: true, raw: substr(s, nl + 1) };
+	return { age: age, raw: raw };
 }
 
-/* 写缓存：仅缓存成功响应；失败绝不缓存，故障状态最多一个 TTL 后就能反映。 */
+/* 写缓存：原子替换（临时文件 + rename），避免并发读到半截 JSON；失败绝不缓存。 */
 function cache_put(key, raw) {
 	if (!cache_key_ok(key))
 		return;
-	fs.writefile(CACHE_DIR + '/fm350.cache.' + key, '' + time() + '\n' + raw);
+	const target = CACHE_DIR + '/fm350.cache.' + key;
+	const tmp = target + '.tmp.' + time();
+	const body = '' + time() + '\n' + raw;
+	if (fs.writefile(tmp, body)) {
+		if (!fs.rename(tmp, target)) {
+			fs.writefile(target, body);
+			try { fs.unlink(tmp); } catch (e) { /* 忽略 */ }
+		}
+	} else {
+		fs.writefile(target, body);
+	}
 }
 
-/* 转发入口：可选存活门（gate）+ 可选读缓存（key）。
+/* 后台脱管刷新（SWR）：绝不阻塞 rpcd 主循环；同一 key 在 BG_LOCK_TTL 内最多只起一个刷新。 */
+function bg_refresh(method, params, timeoutSec, key) {
+	if (!cache_key_ok(key))
+		return;
+	if (backendDownRemain() > 0)
+		return;
+	const lockFile = CACHE_DIR + '/fm350.bg.' + key + '.lock';
+	let lockTxt = fs.readfile(lockFile);
+	if (lockTxt != null) {
+		let lm = match('' + lockTxt, /^[0-9]+/);
+		if (lm != null && (time() - int(lm[0])) < BG_LOCK_TTL)
+			return;
+	}
+	const ncBin = findBinary(['/usr/bin/nc', '/bin/nc', '/usr/sbin/nc', '/sbin/nc']);
+	if (ncBin == '')
+		return;
+	const timeoutBin = findBinary(['/usr/bin/timeout', '/bin/timeout', '/usr/sbin/timeout', '/sbin/timeout']);
+	const port = rpcPort();
+	const budgetSec = (timeoutSec != null && timeoutSec > 0) ? int(timeoutSec) : TMO_READ;
+	const reqFile = CACHE_DIR + '/fm350.bg.' + key + '.req';
+	const outFile = CACHE_DIR + '/fm350.bg.' + key + '.out';
+	const tmpCache = CACHE_DIR + '/fm350.cache.' + key + '.bg';
+	const dstCache = CACHE_DIR + '/fm350.cache.' + key;
+	const payload = { id: 1, method: method, params: params };
+
+	if (!fs.writefile(lockFile, '' + time()))
+		return;
+	if (!fs.writefile(reqFile, sprintf('%J', payload) + '\n')) {
+		try { fs.unlink(lockFile); } catch (e) { /* 忽略 */ }
+		return;
+	}
+
+	let ncCmd = ncBin + ' 127.0.0.1 ' + port + " < '" + reqFile + "' > '" + outFile + "'";
+	if (timeoutBin != '')
+		ncCmd = timeoutBin + ' ' + budgetSec + ' ' + ncCmd;
+
+	/* 子进程关闭全部标准流并在后台运行，popen 句柄立刻返回（<2ms）。 */
+	const shCmd = '(' + ncCmd
+		+ "; if [ -s '" + outFile + "' ] && grep -q '^{' '" + outFile + "' 2>/dev/null; then "
+		+ "{ date +%s; cat '" + outFile + "'; } > '" + tmpCache + "' && mv -f '" + tmpCache + "' '" + dstCache + "'; "
+		+ "rm -f '" + BACKEND_DOWN_FLAG + "'; "
+		+ 'fi; '
+		+ "rm -f '" + reqFile + "' '" + outFile + "' '" + tmpCache + "' '" + lockFile + "'"
+		+ ') </dev/null >/dev/null 2>&1 &';
+
+	try {
+		let p = fs.popen(shCmd, 'r');
+		if (p)
+			p.close();
+	} catch (e) {
+		try { fs.unlink(lockFile); } catch (e2) { /* 忽略 */ }
+		try { fs.unlink(reqFile); } catch (e3) { /* 忽略 */ }
+	}
+}
+
+/* 转发入口：可选存活门（gate）+ 可选读缓存（key，带 SWR 后台刷新）。
  *   gate=true  —— AT 依赖类：守护不在时立即报错，不发起 RPC；
  *   gate=false —— 守护无关类（ports / net / config / set）：照常执行；
  *   key 非 null —— 读缓存生效（只用于轮询类读端点，写类恒 null）。 */
@@ -321,9 +395,15 @@ function rpc_cached(method, params, to, key, gate) {
 	if (gate && !daemon_alive())
 		return { ok: false, error: '后端守护未运行：请执行 /etc/init.d/fm350d start，或检查插件是否完整安装' };
 	if (key != null) {
-		let c = cache_get(key);
-		if (c != null)
-			return c;
+		let entry = cache_read_entry(key);
+		if (entry != null) {
+			if (entry.age <= CACHE_TTL)
+				return { ok: true, raw: entry.raw };
+			if (entry.age <= CACHE_STALE_MAX) {
+				bg_refresh(method, params, to, key);
+				return { ok: true, raw: entry.raw };
+			}
+		}
 	}
 	let r = rpcCall(method, params, to);
 	if (r.ok && key != null)
@@ -472,7 +552,12 @@ return {
 				return r;
 			}
 		},
-		'hangup': { 'call': function(req) { return rpc_cached('hangup', {}, TMO_WRITE, null, true); } },
+		'hangup': { 'call': function(req) {
+			fs.unlink(CACHE_DIR + '/fm350.cache.status');
+			fs.unlink(CACHE_DIR + '/fm350.cache.pdp');
+			fs.unlink(CACHE_DIR + '/fm350.cache.net');
+			return rpc_cached('hangup', {}, TMO_WRITE, null, true);
+		} },
 
 		'at': {
 			'args': { 'cmd': '' },
@@ -490,6 +575,7 @@ return {
 				let args = s(get_arg(req, 'args', ''));
 				if (args == '')
 					return { ok: false, error: '缺少 args，例如 14 / 2 / 20 / 20,6,3,5078' };
+				fs.unlink(CACHE_DIR + '/fm350.cache.lock');
 				return rpc_cached('lock/band', { args: args }, TMO_WRITE, null, true);
 			}
 		},
@@ -499,6 +585,7 @@ return {
 				let args = s(get_arg(req, 'args', ''));
 				if (args == '')
 					return { ok: false, error: '缺少 args，例如 1,11,0,627264,280,3 或 0 取消' };
+				fs.unlink(CACHE_DIR + '/fm350.cache.lock');
 				return rpc_cached('lock/cell', { args: args }, TMO_WRITE, null, true);
 			}
 		},

@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 
-var ZWRT_FM350_VER = '1.0.0';
+var ZWRT_FM350_VER = '1.0.1';
 
 var rpcPing = rpc.declare({ object: 'luci.fm350', method: 'ping', expect: {} });
 var rpcStatus = rpc.declare({ object: 'luci.fm350', method: 'status', params: ['fresh'], expect: {} });

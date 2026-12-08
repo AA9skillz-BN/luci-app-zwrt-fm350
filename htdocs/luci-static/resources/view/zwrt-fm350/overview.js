@@ -4,14 +4,57 @@
 'require zwrt-fm350.api as api';
 'require zwrt-fm350.oscilloscope as oscilloscope';
 
+var FM350_CACHE_KEY = 'zwrt_fm350_overview_v1';
+var FM350_CACHE_TTL_MS = 180000;
+
+function readOverviewCache() {
+	if (typeof sessionStorage === 'undefined')
+		return null;
+	try {
+		var raw = sessionStorage.getItem(FM350_CACHE_KEY);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.ts || (Date.now() - obj.ts) > FM350_CACHE_TTL_MS)
+			return null;
+		if (!obj.st || !obj.st.ok || !obj.st.status)
+			return null;
+		return obj;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeOverviewCache(stEnv, hEnv, nEnv, tEnv) {
+	if (typeof sessionStorage === 'undefined')
+		return;
+	if (!stEnv || !stEnv.ok || !stEnv.status)
+		return;
+	try {
+		sessionStorage.setItem(FM350_CACHE_KEY, JSON.stringify({
+			ts: Date.now(),
+			st: stEnv,
+			h: hEnv || null,
+			n: nEnv || null,
+			t: tEnv || null
+		}));
+	} catch (e) {}
+}
+
 return view.extend({
 	load: function() {
+		var cached = readOverviewCache();
+		if (cached) {
+			return Promise.resolve([cached.st, cached.h || {}, cached.n || {}, cached.t || {}, true]);
+		}
 		return Promise.all([
 			api.status(false),
 			api.rfHistory(),
 			api.net(),
 			api.traffic()
-		]);
+		]).then(function(res) {
+			writeOverviewCache(res[0], res[1], res[2], res[3]);
+			return [res[0], res[1], res[2], res[3], false];
+		});
 	},
 
 	render: function(loaded) {
@@ -26,6 +69,7 @@ return view.extend({
 		var histEnv = loaded[1] || {};
 		var netEnv = loaded[2] || {};
 		var trEnv = loaded[3] || {};
+		var fromCache = loaded[4] === true;
 
 		var errBanner = E('div', { 'class': 'zf-banner is-err', 'style': 'display:none' }, '');
 		var safeBanner = E('div', { 'class': 'zf-banner is-warn', 'style': 'display:none' }, '');
@@ -380,6 +424,7 @@ return view.extend({
 				api.net(),
 				api.traffic()
 			]).then(function(res) {
+				writeOverviewCache(res[0], res[1], res[2], res[3]);
 				ingestResponses(res[0], res[1], res[2], res[3]);
 			});
 		}
@@ -437,6 +482,10 @@ return view.extend({
 		});
 
 		ingestResponses(statusEnv, histEnv, netEnv, trEnv);
+		if (fromCache) {
+			/* SWR 缓存首帧秒出后，异步拉取实时状态并无感更新 */
+			refresh(false);
+		}
 		poll.add(function() {
 			if (!huntMode) return refresh(false);
 		}, 10);
