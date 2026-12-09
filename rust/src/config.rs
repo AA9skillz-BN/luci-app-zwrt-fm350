@@ -129,6 +129,8 @@ pub struct Config {
     pub sshfwd_lan_port: u16,
     /// adb forward 本地端口（127.0.0.1 → 模组 22）。
     pub sshfwd_fwd_port: u16,
+    /// 可选出口 TTL / IPv6 Hop Limit 改写（0 = 关闭，16-255 = 固定值；防物联卡/热点限速）。
+    pub ttl_fix: u8,
     /// 开机/启动自检与 5702 冷启动上下文恢复（默认开启）。
     pub boot_recovery: bool,
     /// USB 2.0 兼容开关（部分主板 USB3 供电不稳时使用，默认关闭）。
@@ -194,6 +196,7 @@ impl Default for Config {
             sshfwd_enable: false,
             sshfwd_lan_port: 2222,
             sshfwd_fwd_port: 2223,
+            ttl_fix: 0,
             boot_recovery: true,
             usb2_compat: false,
             billing_day: 1,
@@ -306,6 +309,7 @@ pub fn load() -> Config {
         sshfwd_enable: opt_bool("sshfwd_enable", d.sshfwd_enable),
         sshfwd_lan_port: opt_num("sshfwd_lan_port", d.sshfwd_lan_port),
         sshfwd_fwd_port: opt_num("sshfwd_fwd_port", d.sshfwd_fwd_port),
+        ttl_fix: opt_num("ttl_fix", d.ttl_fix),
         boot_recovery: opt_bool("boot_recovery", d.boot_recovery),
         usb2_compat: opt_bool("usb2_compat", d.usb2_compat),
         billing_day: opt_num("billing_day", d.billing_day),
@@ -432,6 +436,17 @@ fn validate_value(key: &str, val: &str) -> Result<(), String> {
             if val.parse::<u64>().map(|n| n > 300).unwrap_or(true) =>
         {
             Err(format!("安全锁频回滚时长『{}』非法：应为 0-300 秒", val))
+        }
+        "ttl_fix"
+            if val
+                .parse::<u8>()
+                .map(|n| n != 0 && n < crate::net::ttl::TTL_MIN_ACTIVE)
+                .unwrap_or(true) =>
+        {
+            Err(format!(
+                "出口 TTL/HL 改写值『{}』非法：应为 0（关闭）或 16-255 之间的整数",
+                val
+            ))
         }
         "webhook_type"
             if !matches!(val, "custom" | "feishu" | "wecom" | "telegram" | "bark") =>
@@ -658,6 +673,11 @@ mod tests {
             ("gateway_mode", "static"),
             ("v6_mode", "dhcpv6"),
             ("v6_mode", "off"),
+            ("ttl_fix", "0"),
+            ("ttl_fix", "64"),
+            ("ttl_fix", "65"),
+            ("ttl_fix", "128"),
+            ("ttl_fix", "255"),
         ] {
             assert!(
                 validate_value(k, v).is_ok(),
@@ -707,6 +727,11 @@ mod tests {
             ("auth", "PAP"),
             ("gateway_mode", "auto;reboot"),
             ("v6_mode", "ra;reboot"),
+            ("ttl_fix", "1"),
+            ("ttl_fix", "15"),
+            ("ttl_fix", "256"),
+            ("ttl_fix", "-1"),
+            ("ttl_fix", "64;reboot"),
         ] {
             assert!(
                 validate_value(k, v).is_err(),

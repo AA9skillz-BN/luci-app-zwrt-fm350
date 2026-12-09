@@ -95,6 +95,7 @@ class PackageContractTests(unittest.TestCase):
         uci = (ROOT / "root/etc/config/fm350").read_text(encoding="utf-8")
         self.assertIn("option at_port 'auto'", uci)
         self.assertIn("option apn 'auto'", uci)
+        self.assertIn("option ttl_fix '0'", uci)
         self.assertIn("option boot_recovery '1'", uci)
         self.assertIn("option safe_lock_secs '60'", uci)
         self.assertIn("option imei_write '0'", uci)
@@ -107,6 +108,21 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("apn_auto_resolved", dial_js)
         ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
         self.assertIn("apn_mode", ov_js)
+
+    def test_ttl_fix_contracts(self):
+        mk = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("91-zwrt-fm350-ttl.nft", mk)
+        self.assertIn("zwrt_fm350_ttl", mk)
+        ttl_rs = (ROOT / "rust/src/net/ttl.rs").read_text(encoding="utf-8")
+        self.assertIn("zwrt_fm350_ttl", ttl_rs)
+        self.assertIn("91-zwrt-fm350-ttl.nft", ttl_rs)
+        self.assertIn("ip ttl set", ttl_rs)
+        self.assertIn("ip6 hoplimit set", ttl_rs)
+        dial_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/dial.js").read_text(encoding="utf-8")
+        self.assertIn("selTtlFix", dial_js)
+        self.assertIn("'ttl_fix'", dial_js)
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
+        self.assertIn("ttl_active", ov_js)
 
     def test_ucode_plugin_if_ucode_available(self):
         uc = ROOT / "root/usr/share/rpcd/ucode/fm350.uc"

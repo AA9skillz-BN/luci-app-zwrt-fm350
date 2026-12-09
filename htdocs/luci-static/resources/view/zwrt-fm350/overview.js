@@ -380,13 +380,14 @@ return view.extend({
 			var secret = function(v) { return showSecrets ? (v || '—') : api.maskId(v); };
 			var bearerApn = pdp.apn || pdp.apn_auto_resolved || pdp.bearer_apn || '—';
 			var apnModeTag = pdp.apn_mode === 'auto' ? ' [自动匹配]' : '';
+			var ttlTag = (net.ttl_active && Number(net.ttl_fix || 0) >= 16) ? (' · TTL/HL=' + net.ttl_fix) : '';
 			var kvPairs = [
 				['厂商 / 型号', (info.manufacturer || 'Fibocom') + ' · ' + (info.model || 'FM350-GL')],
 				['模组固件', info.firmware || '—'],
 				['IMEI', secret(info.imei)],
 				['IMSI / ICCID', secret(info.imsi) + ' / ' + secret(info.iccid)],
 				['数据承载', 'CID ' + (pdp.cid || '—') + ' · ' + bearerApn + apnModeTag + ' (' + (pdp.pdp_type || '—') + ')'],
-				['数据网卡 / DNS', (net.dev || tr.dev || '—') + ' · ' + ((net.dns && net.dns.length ? net.dns : pdp.dns || []).join(', ') || '—')],
+				['数据网卡 / DNS', (net.dev || tr.dev || '—') + ttlTag + ' · ' + ((net.dns && net.dns.length ? net.dns : pdp.dns || []).join(', ') || '—')],
 				['LAC / Cell ID', (sig.lac || '—') + ' / ' + (sig.cid || '—')]
 			];
 			infoKv.innerHTML = '';

@@ -42,6 +42,12 @@ pub struct NetStatus {
     pub dns: Vec<String>,
     /// IPv6 子接口上配置的 DNS 列表（v6_mode 托管时由本插件下发）。
     pub dns6: Vec<String>,
+    /// 配置的出口 TTL/HL 改写值（0 = 关闭，16-255 = 固定值）。
+    pub ttl_fix: u8,
+    /// 内核 nftables TTL/HL 改写表当前是否已生效。
+    pub ttl_active: bool,
+    /// 是否已为该数据网卡启用 fw4 流分载旁路，防止流分载跳过 postrouting 漏发原 TTL。
+    pub ttl_bypass_offload: bool,
 }
 
 /// 读取当前网络状态。
@@ -93,6 +99,10 @@ pub fn status(cfg: &Config) -> NetStatus {
             st.dns6 = dns6_out.split_whitespace().map(|s| s.to_string()).collect();
         }
     }
+    let ttl_st = super::ttl::status(cfg);
+    st.ttl_fix = ttl_st.configured;
+    st.ttl_active = ttl_st.active;
+    st.ttl_bypass_offload = ttl_st.bypass_offload;
     st
 }
 

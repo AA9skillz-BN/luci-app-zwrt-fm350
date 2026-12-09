@@ -33,7 +33,8 @@ return view.extend({
 			api.lockStatus(),
 			api.lockSafeStatus(),
 			api.traffic(),
-			api.status(false)
+			api.status(false),
+			api.net()
 		]);
 	},
 
@@ -45,6 +46,7 @@ return view.extend({
 		var safeSt = (loaded[2] && loaded[2].safe_lock) || { pending: false };
 		var tr = (loaded[3] && loaded[3].traffic) || {};
 		var curStatus = (loaded[4] && loaded[4].status) || {};
+		var curNet = (loaded[5] && loaded[5].net) || {};
 		var curSig = curStatus.signal || {};
 		var curPdp = curStatus.pdp || {};
 
@@ -159,6 +161,58 @@ return view.extend({
 		var inpDns4A = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_primary || '119.29.29.29' });
 		var inpDns4B = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_secondary || '223.5.5.5' });
 
+		var cfgTtl = Number(cfg.ttl_fix || 0);
+		var isPresetTtl = (cfgTtl === 0 || cfgTtl === 64 || cfgTtl === 65 || cfgTtl === 128);
+		var initTtlMode = isPresetTtl ? String(cfgTtl) : 'custom';
+		var selTtlFix = E('select', { 'class': 'zf-select' }, [
+			['0', '关闭 · 原始 TTL（默认，零额外开销）'],
+			['64', '固定 64 · 伪装手机 / Linux 直连'],
+			['65', '固定 65 · 兼容路由器后多跳设备'],
+			['128', '固定 128 · 伪装 Windows 直连'],
+			['custom', '自定义值（16–255）']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': initTtlMode === p[0] ? 'selected' : null }, p[1]);
+		}));
+		var inpTtlCustom = E('input', {
+			'class': 'zf-input zf-mono',
+			'type': 'number',
+			'min': '16',
+			'max': '255',
+			'placeholder': '16–255，如 64 / 65 / 128',
+			'value': (!isPresetTtl && cfgTtl >= 16 && cfgTtl <= 255) ? String(cfgTtl) : '64'
+		});
+		var ttlStatusHint = E('div', {
+			'class': 'zf-chip zf-mono',
+			'style': 'display:flex;align-items:center;min-height:36px;padding:6px 10px'
+		}, '');
+		var ttlRightLabel = E('label', {}, 'TTL / Hop Limit 状态');
+
+		function updateTtlStatusText(netObj) {
+			var n = netObj || curNet || {};
+			var activeTtl = (n.ttl_active && Number(n.ttl_fix || 0) >= 16) ? Number(n.ttl_fix) : 0;
+			var wantTtl = selTtlFix.value === 'custom' ? Number(inpTtlCustom.value || 0) : Number(selTtlFix.value || 0);
+			if (wantTtl === 0) {
+				ttlStatusHint.textContent = activeTtl
+					? ('当前已生效 TTL/HL=' + activeTtl + '（保存后关闭并恢复流分载）')
+					: '未启用（零开销，不干预流分载）';
+			} else if (activeTtl === wantTtl) {
+				ttlStatusHint.textContent = '✓ 已生效：TTL/HL=' + activeTtl
+					+ (n.ttl_bypass_offload ? '（已自动旁路流分载）' : '');
+			} else {
+				ttlStatusHint.textContent = '保存后经 nftables 实时生效（TTL/HL=' + wantTtl + '），无需重拨';
+			}
+		}
+
+		function syncTtlUi() {
+			var isCustom = selTtlFix.value === 'custom';
+			ttlRightLabel.textContent = isCustom ? '自定义 TTL / HL 值 (16–255)' : 'TTL / Hop Limit 状态';
+			inpTtlCustom.style.display = isCustom ? '' : 'none';
+			ttlStatusHint.style.display = isCustom ? 'none' : 'flex';
+			updateTtlStatusText(curNet);
+		}
+		selTtlFix.addEventListener('change', syncTtlUi);
+		syncTtlUi();
+
 		var chkAutoDial = E('input', { 'type': 'checkbox', 'checked': cfg.auto_dial !== false ? 'checked' : null });
 		var chkIpv6 = E('input', { 'type': 'checkbox', 'checked': cfg.ipv6 ? 'checked' : null });
 		var chkDnsForce = E('input', { 'type': 'checkbox', 'checked': cfg.dns_force !== false ? 'checked' : null });
@@ -174,6 +228,14 @@ return view.extend({
 				showNotice('手动模式下请输入 APN 名称，或切换为「自动匹配」。', 'warn');
 				return;
 			}
+			var ttlToSave = selTtlFix.value === 'custom' ? inpTtlCustom.value.trim() : selTtlFix.value;
+			if (selTtlFix.value === 'custom') {
+				var ttlNum = Number(ttlToSave);
+				if (!/^[0-9]+$/.test(ttlToSave) || ttlNum < 16 || ttlNum > 255) {
+					showNotice('自定义 TTL / Hop Limit 必须为 16–255 之间的整数。', 'warn');
+					return;
+				}
+			}
 			btnSaveDial.disabled = true;
 			btnSaveAndDial.disabled = true;
 			var pairs = [
@@ -187,6 +249,7 @@ return view.extend({
 				['unbound_policy', selUnbound.value],
 				['dns4_primary', inpDns4A.value.trim()],
 				['dns4_secondary', inpDns4B.value.trim()],
+				['ttl_fix', ttlToSave],
 				['auto_dial', chkAutoDial.checked ? '1' : '0'],
 				['ipv6', chkIpv6.checked ? '1' : '0'],
 				['dns_force', chkDnsForce.checked ? '1' : '0'],
@@ -198,6 +261,12 @@ return view.extend({
 					showNotice('保存失败：' + ((r && r.error) || '未知错误'), 'err');
 					return;
 				}
+				api.net().then(function(nr) {
+					if (nr && nr.net) {
+						curNet = nr.net;
+						updateTtlStatusText(curNet);
+					}
+				});
 				if (andRedial) {
 					showNotice('配置已保存，正在重新拨号…', 'warn');
 					return api.dial('').then(function(dr) {
@@ -205,7 +274,7 @@ return view.extend({
 						else showNotice('配置已保存，但重拨失败：' + ((dr && dr.error) || '请检查信号'), 'err');
 					});
 				}
-				showNotice('✓ 拨号与自愈配置已保存。', 'ok');
+				showNotice('✓ 拨号、TTL/HL 与自愈配置已保存。', 'ok');
 			}).finally(function() {
 				btnSaveDial.disabled = false;
 				btnSaveAndDial.disabled = false;
@@ -245,7 +314,9 @@ return view.extend({
 							E('div', { 'class': 'zf-field' }, [E('label', {}, 'IPv6 模式'), selV6Mode]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '未绑定自愈策略'), selUnbound]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 1 (IPv4)'), inpDns4A]),
-							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 2 (IPv4)'), inpDns4B])
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 2 (IPv4)'), inpDns4B]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '出口 TTL / IPv6 HL 改写'), selTtlFix]),
+							E('div', { 'class': 'zf-field' }, [ttlRightLabel, ttlStatusHint, inpTtlCustom])
 						]),
 						E('div', { 'class': 'zf-toggle-row' }, [E('span', {}, '自动拨号 & 开机 5702 射频重建'), E('div', { 'style': 'display:flex;gap:10px;align-items:center' }, [api.makeToggle(chkAutoDial), api.makeToggle(chkBootRec)])]),
 						E('div', { 'class': 'zf-toggle-row' }, [E('span', {}, '启用 IPv6 / 强制公共 DNS / 断网保活'), E('div', { 'style': 'display:flex;gap:10px;align-items:center' }, [api.makeToggle(chkIpv6), api.makeToggle(chkDnsForce), api.makeToggle(chkNetGuard)])])

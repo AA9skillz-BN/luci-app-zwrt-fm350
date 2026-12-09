@@ -194,6 +194,9 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
             let (data, netg, conflict) = (w.2, w.3, w.4);
             let (conflict, data, netg, purified, route_fixed) = rt::blocking_scope(move || {
                 sig::reapply_on_change(&c2);
+                if let Err(e) = crate::net::sync_ttl(&c2) {
+                    warnf!(format_args!("同步出口 TTL/HL 规则失败: {}", e));
+                }
                 let route_fixed = c2.route_guard && crate::net::route_guard(&c2);
                 let mut conflict = conflict;
                 let mut data = data;

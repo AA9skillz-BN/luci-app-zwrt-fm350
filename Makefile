@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-fm350
-PKG_VERSION:=1.0.2
+PKG_VERSION:=1.0.3
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_MAINTAINER:=AA9skillz-BN
@@ -134,7 +134,11 @@ define Package/$(PKG_NAME)/prerm
 	/usr/sbin/fm350d hangup >/dev/null 2>&1 || true
 	/etc/init.d/fm350d disable 2>/dev/null || true
 	/etc/init.d/fm350-usb-compat disable 2>/dev/null || true
-	rm -f /tmp/luci-indexcache* /tmp/zwrt-fm350-temp
+	rm -f /tmp/luci-indexcache* /tmp/zwrt-fm350-temp /usr/share/nftables.d/ruleset-post/91-zwrt-fm350-ttl.nft
+	if command -v nft >/dev/null 2>&1; then
+		nft 'add table inet zwrt_fm350_ttl; delete table inet zwrt_fm350_ttl' >/dev/null 2>&1 || true
+		nft -a list chain inet fw4 forward 2>/dev/null | sed -n 's/.*!zwrt-fm350: ttl-bypass-offload.*# handle \([0-9][0-9]*\).*/delete rule inet fw4 forward handle \1/p' | nft -f - >/dev/null 2>&1 || true
+	fi
 	exit 0
 }
 endef

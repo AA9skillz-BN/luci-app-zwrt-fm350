@@ -231,6 +231,7 @@ pub fn reset_usb_data_dev(cfg: &Config) -> bool {
             enable_and_solicit_v6_ra(&new_dev);
         }
     }
+    let _ = super::ttl::sync(cfg);
     ok
 }
 
@@ -371,6 +372,7 @@ pub fn apply_after_dial(
         dns_matches(cfg, dns)?;
     }
 
+    let _ = super::ttl::sync(cfg);
     mark_applied(cfg);
     Ok(last)
 }

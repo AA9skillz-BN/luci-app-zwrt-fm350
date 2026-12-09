@@ -92,7 +92,15 @@ pub fn dispatch(
         "/api/config" => {
             if *method == Method::Post {
                 match crate::config::save(payload) {
-                    Ok(()) => ok(serde_json::json!({ "config": crate::config::load() })),
+                    Ok(()) => {
+                        let fresh = crate::config::load();
+                        if payload.get("ttl_fix").is_some() {
+                            if let Err(e) = crate::net::sync_ttl(&fresh) {
+                                return err(&e);
+                            }
+                        }
+                        ok(serde_json::json!({ "config": fresh }))
+                    }
                     Err(e) => err(&e),
                 }
             } else {
@@ -548,10 +556,19 @@ pub fn dispatch(
             {
                 return err("键名不合法");
             }
+            let is_ttl_key = key == "ttl_fix";
             let mut obj = serde_json::Map::new();
             obj.insert(key, Json::String(val));
             match crate::config::save(&Json::Object(obj)) {
-                Ok(()) => ok(serde_json::json!({ "config": crate::config::load() })),
+                Ok(()) => {
+                    let fresh = crate::config::load();
+                    if is_ttl_key {
+                        if let Err(e) = crate::net::sync_ttl(&fresh) {
+                            return err(&e);
+                        }
+                    }
+                    ok(serde_json::json!({ "config": fresh }))
+                }
                 Err(e) => err(&e),
             }
         }

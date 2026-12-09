@@ -31,6 +31,7 @@ pub mod heal;
 pub mod iface;
 pub mod probe;
 pub mod shell;
+pub mod ttl;
 pub mod v6;
 
 pub use dns::{
@@ -54,6 +55,7 @@ pub use probe::{
     downlink_unbound, foreign_ifaces_on_dev, DataHealth,
 };
 pub use shell::{failed, real, sh, uci, uci_batch, RunMode};
+pub use ttl::{status as ttl_status, sync as sync_ttl, TtlStatus};
 pub use v6::{
     apply_ipv6_addr, enable_and_solicit_v6_ra, enable_v6_ra, has_global_v6, needs_refresh,
     ra_v6_ready, refresh_ipv6_iface, solicit_and_wait_ra, trigger_rs, v6_dhcp_mode, v6_managed,
