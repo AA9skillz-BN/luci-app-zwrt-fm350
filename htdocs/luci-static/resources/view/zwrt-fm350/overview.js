@@ -378,12 +378,14 @@ return view.extend({
 			/* Hardware & Bearer KV */
 			btnToggleSecret.textContent = showSecrets ? '🙈 隐藏敏感串号' : '👁 显示敏感串号';
 			var secret = function(v) { return showSecrets ? (v || '—') : api.maskId(v); };
+			var bearerApn = pdp.apn || pdp.apn_auto_resolved || pdp.bearer_apn || '—';
+			var apnModeTag = pdp.apn_mode === 'auto' ? ' [自动匹配]' : '';
 			var kvPairs = [
 				['厂商 / 型号', (info.manufacturer || 'Fibocom') + ' · ' + (info.model || 'FM350-GL')],
 				['模组固件', info.firmware || '—'],
 				['IMEI', secret(info.imei)],
 				['IMSI / ICCID', secret(info.imsi) + ' / ' + secret(info.iccid)],
-				['数据承载', 'CID ' + (pdp.cid || '—') + ' · ' + (pdp.apn || '—') + ' (' + (pdp.pdp_type || '—') + ')'],
+				['数据承载', 'CID ' + (pdp.cid || '—') + ' · ' + bearerApn + apnModeTag + ' (' + (pdp.pdp_type || '—') + ')'],
 				['数据网卡 / DNS', (net.dev || tr.dev || '—') + ' · ' + ((net.dns && net.dns.length ? net.dns : pdp.dns || []).join(', ') || '—')],
 				['LAC / Cell ID', (sig.lac || '—') + ' / ' + (sig.cid || '—')]
 			];

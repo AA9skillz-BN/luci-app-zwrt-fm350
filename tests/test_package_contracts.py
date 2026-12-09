@@ -94,11 +94,19 @@ class PackageContractTests(unittest.TestCase):
     def test_default_uci_config_uses_auto_port_and_safe_defaults(self):
         uci = (ROOT / "root/etc/config/fm350").read_text(encoding="utf-8")
         self.assertIn("option at_port 'auto'", uci)
+        self.assertIn("option apn 'auto'", uci)
         self.assertIn("option boot_recovery '1'", uci)
         self.assertIn("option safe_lock_secs '60'", uci)
         self.assertIn("option imei_write '0'", uci)
         self.assertIn("option sshfwd_enable '0'", uci)
         self.assertIn("option webhook_enable '0'", uci)
+
+    def test_dial_view_exposes_auto_apn_mode(self):
+        dial_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/dial.js").read_text(encoding="utf-8")
+        self.assertIn("selApnMode", dial_js)
+        self.assertIn("apn_auto_resolved", dial_js)
+        ov_js = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
+        self.assertIn("apn_mode", ov_js)
 
     def test_ucode_plugin_if_ucode_available(self):
         uc = ROOT / "root/usr/share/rpcd/ucode/fm350.uc"

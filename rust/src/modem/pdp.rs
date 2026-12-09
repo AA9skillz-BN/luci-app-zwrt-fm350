@@ -81,6 +81,14 @@ pub struct PdpState {
     /// （手册 §12.2.10）；CGDCONT 本身写成 IMS APN 也算。
     /// IMS 承载的地址不是数据链路地址，绝不配到主机网口。
     pub bearer_is_ims: bool,
+    /// 当前 APN 配置模式：`"auto"`（按 SIM 卡 PLMN 自动匹配）或 `"manual"`。
+    pub apn_mode: String,
+    /// 自动匹配命中的运营商名称（如 `"中国电信"`），未命中或手动模式时为空。
+    pub apn_auto_carrier: String,
+    /// 当前 SIM 卡 IMSI 提取出的 5 位 PLMN（如 `"46011"`），不可用时为空。
+    pub apn_auto_plmn: String,
+    /// 自动匹配推导出的目标 APN（如 `"CTNET"`），未命中或手动模式时为空。
+    pub apn_auto_resolved: String,
     pub raw: Vec<(String, String)>,
 }
 
@@ -98,6 +106,31 @@ impl PdpState {
     /// 采信它会让守护反复把「IPv6-only 会话」写进静态接口。
     pub fn usable_for_data(&self) -> bool {
         self.active && self.has_address() && !self.bearer_is_ims
+    }
+
+    /// 零额外 AT 指令：结合已知 IMSI 与当前配置，补齐自动 APN 元数据。
+    pub fn enrich_apn_meta(&mut self, cfg: &Config, imsi: &str) {
+        let resolved = resolve_apn_from_imsi(&cfg.apn, imsi);
+        self.apn_mode = if resolved.auto {
+            "auto".to_string()
+        } else {
+            "manual".to_string()
+        };
+        self.apn_auto_plmn = resolved.plmn;
+        if resolved.auto {
+            self.apn_auto_carrier = resolved.carrier;
+            self.apn_auto_resolved = resolved.effective.clone().unwrap_or_default();
+        } else {
+            self.apn_auto_carrier.clear();
+            self.apn_auto_resolved.clear();
+        }
+        if self.apn.is_empty() || is_auto_apn(&self.apn) {
+            if !self.apn_auto_resolved.is_empty() {
+                self.apn = self.apn_auto_resolved.clone();
+            } else if !self.bearer_apn.is_empty() && !self.bearer_is_ims {
+                self.apn = self.bearer_apn.clone();
+            }
+        }
     }
 }
 
@@ -177,7 +210,32 @@ pub fn is_cme_5702(resp: &str) -> bool {
     resp.contains("5702")
 }
 
-/// 判断 APN 是否仍为出厂/通用默认值（用户自定义值绝不覆盖）。
+/// 运营商 PLMN → 推荐默认数据 APN 映射条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CarrierApnProfile {
+    pub plmn: &'static str,
+    pub carrier: &'static str,
+    pub apn: &'static str,
+}
+
+/// 拨号 / 状态路径解析出的有效 APN 结论。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedApn {
+    pub configured: String,
+    pub effective: Option<String>,
+    pub auto: bool,
+    pub carrier: String,
+    pub plmn: String,
+    pub source: &'static str,
+}
+
+/// 是否启用「按 SIM 卡 PLMN 自动匹配 APN」模式（`auto` 或留空）。
+pub fn is_auto_apn(apn: &str) -> bool {
+    let t = apn.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto")
+}
+
+/// 判断 APN 是否仍为历史出厂/通用静态默认值（用户自定义值绝不覆盖）。
 pub fn is_default_apn(apn: &str) -> bool {
     matches!(
         apn.trim().to_ascii_lowercase().as_str(),
@@ -185,32 +243,136 @@ pub fn is_default_apn(apn: &str) -> bool {
     )
 }
 
-/// 按国内四大运营商 IMSI 前缀推导推荐默认数据 APN。
-pub fn apn_for_imsi(imsi: &str) -> Option<&'static str> {
+/// 从 `AT+CIMI` 响应文本中提取干净的数字 IMSI。
+pub fn extract_imsi(cimi_resp: &str) -> Option<&str> {
+    cimi_resp
+        .lines()
+        .map(str::trim)
+        .find(|l| l.len() >= 6 && l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 比较目标 APN 与模组 `CGCONTRDP` 返回的实际承载 APN 是否一致。
+///
+/// FM350 实机常返回带后缀形态（如 `ctnet.MNC011.MCC460.GPRS`），
+/// 因此除大小写无关全等外，`<target>.` 前缀也视作一致。
+pub fn apn_matches_bearer(expected: &str, bearer_apn: &str) -> bool {
+    let exp = expected.trim().trim_matches('"').to_ascii_lowercase();
+    let got = bearer_apn.trim().trim_matches('"').to_ascii_lowercase();
+    if exp.is_empty() || got.is_empty() {
+        return true;
+    }
+    got == exp || got.starts_with(&format!("{}.", exp))
+}
+
+/// 按 SIM 卡 IMSI/PLMN 前缀推导运营商信息与推荐默认数据 APN。
+///
+/// 内地四大运营商（移动/电信/联通/广电）为主，同时兼容港澳台常见运营商；
+/// 境外/小众虚拟运营商返回 `None`，由自动模式交回模组/网络默认承载。
+pub fn carrier_profile_for_imsi(imsi: &str) -> Option<CarrierApnProfile> {
     let s = imsi.trim();
-    if s.len() < 5 {
+    if s.len() < 5 || !s.as_bytes()[..5].iter().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if ["46000", "46002", "46004", "46007", "46008", "46020"]
-        .iter()
-        .any(|p| s.starts_with(p))
-    {
-        Some("CMNET")
-    } else if ["46003", "46005", "46011", "46012", "46013"]
-        .iter()
-        .any(|p| s.starts_with(p))
-    {
-        Some("CTNET")
-    } else if ["46001", "46006", "46009", "46010"]
-        .iter()
-        .any(|p| s.starts_with(p))
-    {
-        Some("3GNET")
-    } else if s.starts_with("46015") {
-        Some("CBNET")
-    } else {
-        None
+    let plmn = &s[..5];
+    match plmn {
+        "46000" => Some(CarrierApnProfile { plmn: "46000", carrier: "中国移动", apn: "CMNET" }),
+        "46002" => Some(CarrierApnProfile { plmn: "46002", carrier: "中国移动", apn: "CMNET" }),
+        "46004" => Some(CarrierApnProfile { plmn: "46004", carrier: "中国移动", apn: "CMNET" }),
+        "46007" => Some(CarrierApnProfile { plmn: "46007", carrier: "中国移动", apn: "CMNET" }),
+        "46008" => Some(CarrierApnProfile { plmn: "46008", carrier: "中国移动", apn: "CMNET" }),
+        "46020" => Some(CarrierApnProfile { plmn: "46020", carrier: "中国移动", apn: "CMNET" }),
+        "46003" => Some(CarrierApnProfile { plmn: "46003", carrier: "中国电信", apn: "CTNET" }),
+        "46005" => Some(CarrierApnProfile { plmn: "46005", carrier: "中国电信", apn: "CTNET" }),
+        "46011" => Some(CarrierApnProfile { plmn: "46011", carrier: "中国电信", apn: "CTNET" }),
+        "46012" => Some(CarrierApnProfile { plmn: "46012", carrier: "中国电信", apn: "CTNET" }),
+        "46013" => Some(CarrierApnProfile { plmn: "46013", carrier: "中国电信", apn: "CTNET" }),
+        "46001" => Some(CarrierApnProfile { plmn: "46001", carrier: "中国联通", apn: "3GNET" }),
+        "46006" => Some(CarrierApnProfile { plmn: "46006", carrier: "中国联通", apn: "3GNET" }),
+        "46009" => Some(CarrierApnProfile { plmn: "46009", carrier: "中国联通", apn: "3GNET" }),
+        "46010" => Some(CarrierApnProfile { plmn: "46010", carrier: "中国联通", apn: "3GNET" }),
+        "46015" => Some(CarrierApnProfile { plmn: "46015", carrier: "中国广电", apn: "CBNET" }),
+        "45412" => Some(CarrierApnProfile { plmn: "45412", carrier: "中国移动香港", apn: "cmhk" }),
+        "45413" => Some(CarrierApnProfile { plmn: "45413", carrier: "中国移动香港", apn: "cmhk" }),
+        "45400" => Some(CarrierApnProfile { plmn: "45400", carrier: "香港 CSL", apn: "mobile" }),
+        "45402" => Some(CarrierApnProfile { plmn: "45402", carrier: "香港 CSL", apn: "mobile" }),
+        "45418" => Some(CarrierApnProfile { plmn: "45418", carrier: "香港 CSL", apn: "mobile" }),
+        "45403" => Some(CarrierApnProfile { plmn: "45403", carrier: "香港 3HK", apn: "mobile.three.com.hk" }),
+        "45404" => Some(CarrierApnProfile { plmn: "45404", carrier: "香港 3HK", apn: "mobile.three.com.hk" }),
+        "45406" => Some(CarrierApnProfile { plmn: "45406", carrier: "香港 SmarTone", apn: "internet" }),
+        "45415" => Some(CarrierApnProfile { plmn: "45415", carrier: "香港 SmarTone", apn: "internet" }),
+        "45417" => Some(CarrierApnProfile { plmn: "45417", carrier: "香港 SmarTone", apn: "internet" }),
+        "45501" => Some(CarrierApnProfile { plmn: "45501", carrier: "澳门 CTM", apn: "ctm-mobile" }),
+        "45504" => Some(CarrierApnProfile { plmn: "45504", carrier: "澳门 CTM", apn: "ctm-mobile" }),
+        "45502" => Some(CarrierApnProfile { plmn: "45502", carrier: "澳门电信", apn: "ctnet" }),
+        "45507" => Some(CarrierApnProfile { plmn: "45507", carrier: "澳门电信", apn: "ctnet" }),
+        "46692" => Some(CarrierApnProfile { plmn: "46692", carrier: "中华电信", apn: "internet" }),
+        "46601" => Some(CarrierApnProfile { plmn: "46601", carrier: "远传电信", apn: "internet" }),
+        "46697" => Some(CarrierApnProfile { plmn: "46697", carrier: "台湾大哥大", apn: "internet" }),
+        _ => None,
     }
+}
+
+/// 按国内及港澳台常见运营商 IMSI 前缀推导推荐默认数据 APN。
+pub fn apn_for_imsi(imsi: &str) -> Option<&'static str> {
+    carrier_profile_for_imsi(imsi).map(|p| p.apn)
+}
+
+/// 纯函数：根据配置的 APN 值与 SIM IMSI 计算本次拨号应使用的有效 APN。
+pub fn resolve_apn_from_imsi(configured: &str, imsi: &str) -> ResolvedApn {
+    let trimmed = configured.trim();
+    let imsi_clean = imsi.trim();
+    let plmn = if imsi_clean.len() >= 5
+        && imsi_clean.as_bytes()[..5]
+            .iter()
+            .all(|b| b.is_ascii_digit())
+    {
+        imsi_clean[..5].to_string()
+    } else {
+        String::new()
+    };
+
+    if !is_auto_apn(trimmed) {
+        return ResolvedApn {
+            configured: trimmed.to_string(),
+            effective: Some(trimmed.to_string()),
+            auto: false,
+            carrier: String::new(),
+            plmn,
+            source: "manual",
+        };
+    }
+
+    if let Some(profile) = carrier_profile_for_imsi(imsi_clean) {
+        ResolvedApn {
+            configured: "auto".to_string(),
+            effective: Some(profile.apn.to_string()),
+            auto: true,
+            carrier: profile.carrier.to_string(),
+            plmn: profile.plmn.to_string(),
+            source: "imsi",
+        }
+    } else {
+        ResolvedApn {
+            configured: "auto".to_string(),
+            effective: None,
+            auto: true,
+            carrier: String::new(),
+            plmn,
+            source: "network",
+        }
+    }
+}
+
+/// 运行态按配置解析目标 APN：手动模式零额外 AT，自动模式查一次 `AT+CIMI`。
+pub fn resolve_apn(at: &AtHandle, prio: AtPriority, cfg: &Config) -> ResolvedApn {
+    if !is_auto_apn(&cfg.apn) {
+        return resolve_apn_from_imsi(&cfg.apn, "");
+    }
+    let imsi = run_as(at, prio, cfg, at_cmd::CIMI)
+        .ok()
+        .and_then(|r| extract_imsi(&r).map(str::to_string))
+        .unwrap_or_default();
+    resolve_apn_from_imsi(&cfg.apn, &imsi)
 }
 
 /// 从 `AT+CGDCONT?` 响应中挑选首个非 IMS 的数据承载 CID（找不到时返回 None）。
@@ -385,7 +547,12 @@ pub fn pdp(at: &AtHandle, prio: AtPriority, cfg: &Config) -> PdpState {
             }
         }
     }
-    if st.apn.is_empty() {
+    st.apn_mode = if is_auto_apn(&cfg.apn) {
+        "auto".to_string()
+    } else {
+        "manual".to_string()
+    };
+    if st.apn.is_empty() && !is_auto_apn(&cfg.apn) {
         st.apn = cfg.apn.clone();
     }
     if st.pdp_type.is_empty() {
@@ -699,7 +866,22 @@ pub fn dial(at: &AtHandle, cfg: &Config) -> AtResult<PdpState> {
         }
     }
 
-    let _ = set_apn(at, prio, cfg, &cfg.apn, &cfg.pdp_type);
+    let resolved = resolve_apn(at, prio, cfg);
+    let target_apn = resolved.effective.as_deref();
+    if let Some(apn_val) = target_apn {
+        if resolved.auto {
+            crate::infof!(format_args!(
+                "APN 自动匹配：{} ({}) → {}",
+                resolved.carrier, resolved.plmn, apn_val
+            ));
+        }
+        let _ = set_apn(at, prio, cfg, apn_val, &cfg.pdp_type);
+    } else {
+        crate::infof!(format_args!(
+            "APN 处于自动模式但 PLMN ({}) 未命中内置运营商表，沿用模组/网络默认承载",
+            if resolved.plmn.is_empty() { "未知" } else { &resolved.plmn }
+        ));
+    }
     // 鉴权必须在 CGACT 之前就位
     let _ = apply_auth(at, prio, cfg);
 
@@ -716,11 +898,14 @@ pub fn dial(at: &AtHandle, cfg: &Config) -> AtResult<PdpState> {
     // 只重写定义不会改变已建承载，必须「去激活 → 等待释放 → 重新激活」，
     // 模组才会按数据 APN 重新建立 PDN。
     if before.bearer_is_ims {
+        let display_apn = target_apn.unwrap_or("网络默认");
         crate::infof!(format_args!(
             "数据 cid {} 被 IMS 承载占用（承载 APN={}），跳过并重新下发数据 APN {}",
-            cfg.cid, before.bearer_apn, cfg.apn
+            cfg.cid, before.bearer_apn, display_apn
         ));
-        let _ = set_apn(at, prio, cfg, &cfg.apn, &cfg.pdp_type);
+        if let Some(apn_val) = target_apn {
+            let _ = set_apn(at, prio, cfg, apn_val, &cfg.pdp_type);
+        }
         let _ = apply_auth(at, prio, cfg);
         let _ = run_as(at, prio, cfg, &at_cmd::deactivate(cfg.cid));
         std::thread::sleep(Duration::from_secs(IMS_REBUILD_SETTLE_SECS));
@@ -729,7 +914,7 @@ pub fn dial(at: &AtHandle, cfg: &Config) -> AtResult<PdpState> {
         if before.bearer_is_ims {
             return Err(format!(
                 "重新下发数据 APN {} 后激活承载仍为 IMS（{}），跳过该承载",
-                cfg.apn, before.bearer_apn
+                display_apn, before.bearer_apn
             ));
         }
         if before.usable_for_data() {
@@ -737,8 +922,27 @@ pub fn dial(at: &AtHandle, cfg: &Config) -> AtResult<PdpState> {
         }
     }
 
+    // 换卡 / 改 APN 切换守卫：若已激活承载的 APN 与目标 APN 不一致，主动重建 PDN
     if before.usable_for_data() {
-        return Ok(before);
+        if let Some(apn_val) = target_apn {
+            if !before.bearer_apn.is_empty() && !apn_matches_bearer(apn_val, &before.bearer_apn) {
+                crate::infof!(format_args!(
+                    "数据 cid {} 当前承载 APN ({}) 与目标 APN ({}) 不一致，重建承载以切换 APN",
+                    cfg.cid, before.bearer_apn, apn_val
+                ));
+                let _ = run_as(at, prio, cfg, &at_cmd::deactivate(cfg.cid));
+                std::thread::sleep(Duration::from_secs(IMS_REBUILD_SETTLE_SECS));
+                let _ = run_as(at, prio, cfg, &at_cmd::activate(cfg.cid));
+                before = poll_for_address(at, prio, cfg);
+                if before.usable_for_data() {
+                    return Ok(before);
+                }
+            } else {
+                return Ok(before);
+            }
+        } else {
+            return Ok(before);
+        }
     }
 
     let r = run_as(at, prio, cfg, &at_cmd::activate(cfg.cid))?;
@@ -888,14 +1092,29 @@ pub fn boot_provision(at: &AtHandle, cfg: &Config) -> bool {
         }
     }
 
-    // 3. 按 IMSI 匹配国内四大运营商默认 APN（绝不覆盖用户自定义值）
-    if is_default_apn(&active_cfg.apn) {
+    // 3. 按 IMSI 自动匹配运营商默认 APN：
+    //    - 若配置为 auto：保留 UCI 中的 auto（实现换卡即用），仅同步模组 CGDCONT 并记入时间线；
+    //    - 若配置为历史静态默认值（ctnet/cmiot5g 等）：保留兼容纠偏逻辑（绝不覆盖用户自定义值）。
+    if is_auto_apn(&active_cfg.apn) {
         if let Ok(cimi) = run_as(at, AtPriority::Low, &active_cfg, at_cmd::CIMI) {
-            let imsi = cimi
-                .lines()
-                .map(str::trim)
-                .find(|l| l.len() >= 6 && l.bytes().all(|b| b.is_ascii_digit()))
-                .unwrap_or("");
+            if let Some(imsi) = extract_imsi(&cimi) {
+                if let Some(profile) = carrier_profile_for_imsi(imsi) {
+                    crate::infof!(format_args!(
+                        "启动自检：自动 APN 模式识别 {} ({}) → {}",
+                        profile.carrier, profile.plmn, profile.apn
+                    ));
+                    crate::daemon::telemetry::push_event(
+                        "info",
+                        "APN 自动匹配",
+                        &format!("{} ({}) → {}", profile.carrier, profile.plmn, profile.apn),
+                    );
+                    let _ = set_apn(at, AtPriority::Low, &active_cfg, profile.apn, &active_cfg.pdp_type);
+                }
+            }
+        }
+    } else if is_default_apn(&active_cfg.apn) {
+        if let Ok(cimi) = run_as(at, AtPriority::Low, &active_cfg, at_cmd::CIMI) {
+            let imsi = extract_imsi(&cimi).unwrap_or("");
             if let Some(target_apn) = apn_for_imsi(imsi) {
                 if !active_cfg.apn.eq_ignore_ascii_case(target_apn) {
                     crate::infof!(format_args!(
@@ -956,6 +1175,68 @@ mod zwrt_pdp_tests {
 
         let cgdcont = "+CGDCONT: 1,\"IPV4V6\",\"IMS\",\"\",0,0\n+CGDCONT: 2,\"IPV4V6\",\"CTNET\",\"\",0,0\nOK";
         assert_eq!(pick_non_ims_cid(cgdcont), Some(2));
+    }
+
+    #[test]
+    fn auto_apn_resolution_and_bearer_matching() {
+        assert!(is_auto_apn("auto"));
+        assert!(is_auto_apn("AUTO"));
+        assert!(is_auto_apn(""));
+        assert!(!is_auto_apn("ctnet"));
+        assert!(!is_default_apn("auto"), "auto 模式不得被当成静态旧默认值覆写");
+
+        let ct = resolve_apn_from_imsi("auto", "460110123456789");
+        assert!(ct.auto);
+        assert_eq!(ct.carrier, "中国电信");
+        assert_eq!(ct.plmn, "46011");
+        assert_eq!(ct.effective.as_deref(), Some("CTNET"));
+        assert_eq!(ct.source, "imsi");
+
+        let cm = resolve_apn_from_imsi("AUTO", "460000123456789");
+        assert_eq!(cm.carrier, "中国移动");
+        assert_eq!(cm.effective.as_deref(), Some("CMNET"));
+
+        let cu = resolve_apn_from_imsi("", "460010123456789");
+        assert_eq!(cu.carrier, "中国联通");
+        assert_eq!(cu.effective.as_deref(), Some("3GNET"));
+
+        let cb = resolve_apn_from_imsi("auto", "460150123456789");
+        assert_eq!(cb.carrier, "中国广电");
+        assert_eq!(cb.effective.as_deref(), Some("CBNET"));
+
+        let hk = resolve_apn_from_imsi("auto", "454120123456789");
+        assert_eq!(hk.carrier, "中国移动香港");
+        assert_eq!(hk.effective.as_deref(), Some("cmhk"));
+
+        // 未知境外运营商：不写字面量 "auto"，交回网络默认承载
+        let unknown = resolve_apn_from_imsi("auto", "310260123456789");
+        assert!(unknown.auto);
+        assert_eq!(unknown.effective, None);
+        assert_eq!(unknown.plmn, "31026");
+        assert_eq!(unknown.source, "network");
+
+        // 手动自定义 APN 原样透传
+        let manual = resolve_apn_from_imsi("custom.corp.apn", "460110123456789");
+        assert!(!manual.auto);
+        assert_eq!(manual.effective.as_deref(), Some("custom.corp.apn"));
+        assert_eq!(manual.source, "manual");
+
+        // 承载 APN 匹配：支持 FM350 带 .MNCxxx.MCC460.GPRS 后缀
+        assert!(apn_matches_bearer("CTNET", "ctnet"));
+        assert!(apn_matches_bearer("CTNET", "ctnet.MNC011.MCC460.GPRS"));
+        assert!(!apn_matches_bearer("CMNET", "ctnet.MNC011.MCC460.GPRS"));
+        assert!(!apn_matches_bearer("CTNET", "ctnet2"));
+
+        // PdpState 元数据补齐：避免前端显示原始 "auto"
+        let mut cfg = Config::default();
+        cfg.apn = "auto".into();
+        let mut st = PdpState::default();
+        st.enrich_apn_meta(&cfg, "460000123456789");
+        assert_eq!(st.apn_mode, "auto");
+        assert_eq!(st.apn_auto_carrier, "中国移动");
+        assert_eq!(st.apn_auto_plmn, "46000");
+        assert_eq!(st.apn_auto_resolved, "CMNET");
+        assert_eq!(st.apn, "CMNET");
     }
 }
 

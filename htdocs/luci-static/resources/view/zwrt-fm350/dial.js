@@ -44,7 +44,9 @@ return view.extend({
 		var lockRaw = (loaded[1] && loaded[1].lock) || [];
 		var safeSt = (loaded[2] && loaded[2].safe_lock) || { pending: false };
 		var tr = (loaded[3] && loaded[3].traffic) || {};
-		var curSig = (loaded[4] && loaded[4].status && loaded[4].status.signal) || {};
+		var curStatus = (loaded[4] && loaded[4].status) || {};
+		var curSig = curStatus.signal || {};
+		var curPdp = curStatus.pdp || {};
 
 		var notice = E('div', { 'class': 'zf-banner', 'style': 'display:none' }, '');
 		var safeBanner = E('div', { 'class': 'zf-banner is-warn', 'style': 'display:none' }, '');
@@ -90,7 +92,47 @@ return view.extend({
 		}
 
 		/* ---- Card 1: Dial & Network Settings ---- */
-		var inpApn = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.apn || 'CTNET', 'placeholder': '如 CTNET / CMNET / 3GNET' });
+		var cfgApnRaw = String(cfg.apn || 'auto').trim();
+		var isAutoInit = (!cfgApnRaw || cfgApnRaw.toLowerCase() === 'auto');
+		var resolvedApnHint = curPdp.apn_auto_resolved || curPdp.apn || '';
+		var detectedCarrier = curPdp.apn_auto_carrier || curSig.operator_name || '';
+		var detectedPlmn = curPdp.apn_auto_plmn || '';
+
+		var selApnMode = E('select', { 'class': 'zf-select' }, [
+			['auto', '自动匹配 · 按 SIM 卡 PLMN（推荐，换卡即用）'],
+			['manual', '手动指定 APN']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': (isAutoInit ? 'auto' : 'manual') === p[0] ? 'selected' : null }, p[1]);
+		}));
+
+		var inpApn = E('input', {
+			'class': 'zf-input zf-mono',
+			'value': isAutoInit ? (resolvedApnHint || 'CTNET') : cfgApnRaw,
+			'placeholder': '如 CTNET / CMNET / 3GNET / CBNET'
+		});
+		var apnAutoText = (detectedCarrier && resolvedApnHint)
+			? (detectedCarrier + (detectedPlmn ? (' (' + detectedPlmn + ')') : '') + ' → ' + resolvedApnHint)
+			: (resolvedApnHint ? ('当前识别 → ' + resolvedApnHint) : '已启用自动匹配（拨号时按 SIM 卡 PLMN 自动选择 APN）');
+		var apnAutoHint = E('div', {
+			'class': 'zf-chip zf-mono',
+			'style': 'display:flex;align-items:center;min-height:36px;padding:6px 10px'
+		}, apnAutoText);
+		var apnValLabel = E('label', {}, isAutoInit ? '当前自动识别结果' : '自定义 APN 接入点');
+		var apnSubPill = E('span', { 'class': 'zf-pill ' + (isAutoInit ? 'is-ok' : '') },
+			isAutoInit ? ('自动匹配' + (resolvedApnHint ? (' · ' + resolvedApnHint) : '')) : '手动 APN · 避开 IMS');
+
+		function syncApnModeUi() {
+			var auto = selApnMode.value === 'auto';
+			apnValLabel.textContent = auto ? '当前自动识别结果' : '自定义 APN 接入点';
+			apnAutoHint.style.display = auto ? 'flex' : 'none';
+			inpApn.style.display = auto ? 'none' : '';
+			apnSubPill.className = 'zf-pill ' + (auto ? 'is-ok' : '');
+			apnSubPill.textContent = auto
+				? ('自动匹配' + (resolvedApnHint ? (' · ' + resolvedApnHint) : ''))
+				: '手动 APN · 避开 IMS';
+		}
+		selApnMode.addEventListener('change', syncApnModeUi);
+		syncApnModeUi();
 		var selPdp = E('select', { 'class': 'zf-select' }, ['IPV4V6', 'IP', 'IPV6'].map(function(v) {
 			return E('option', { 'value': v, 'selected': (cfg.pdp_type || 'IPV4V6') === v ? 'selected' : null }, v);
 		}));
@@ -127,10 +169,15 @@ return view.extend({
 		var btnSaveAndDial = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-ok zf-btn-sm' }, '保存并立即重拨');
 
 		function saveDialConfig(andRedial) {
+			var apnToSave = selApnMode.value === 'auto' ? 'auto' : inpApn.value.trim();
+			if (selApnMode.value === 'manual' && !apnToSave) {
+				showNotice('手动模式下请输入 APN 名称，或切换为「自动匹配」。', 'warn');
+				return;
+			}
 			btnSaveDial.disabled = true;
 			btnSaveAndDial.disabled = true;
 			var pairs = [
-				['apn', inpApn.value.trim()],
+				['apn', apnToSave],
 				['pdp_type', selPdp.value],
 				['cid', inpCid.value.trim() || '2'],
 				['auth', selAuth.value],
@@ -178,10 +225,11 @@ return view.extend({
 			]),
 			E('div', { 'class': 'zf-grid-2' }, [
 				E('div', { 'class': 'zf-subcard' }, [
-					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, 'APN 与 PDP 承载'), E('span', { 'class': 'zf-pill' }, '避开 IMS')]),
+					E('div', { 'class': 'zf-subcard-head' }, [E('strong', {}, 'APN 与 PDP 承载'), apnSubPill]),
 					E('div', { 'class': 'zf-subcard-body' }, [
 						E('div', { 'class': 'zf-form-grid' }, [
-							E('div', { 'class': 'zf-field' }, [E('label', {}, 'APN 接入点'), inpApn]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, 'APN 模式'), selApnMode]),
+							E('div', { 'class': 'zf-field' }, [apnValLabel, apnAutoHint, inpApn]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, 'PDP 类型'), selPdp]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '数据承载 CID (通常为 2)'), inpCid]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '鉴权方式'), selAuth]),

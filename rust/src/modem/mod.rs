@@ -47,8 +47,8 @@ pub use lock::{
     set_sim_slot, set_usb_mode,
 };
 pub use pdp::{
-    apply_auth, boot_provision, cgact_state, dial, hangup, pdp, set_apn, DialOutcome, PdpState,
-    Readiness,
+    apn_for_imsi, apply_auth, boot_provision, carrier_profile_for_imsi, cgact_state, dial, hangup,
+    is_auto_apn, pdp, set_apn, CarrierApnProfile, DialOutcome, PdpState, Readiness, ResolvedApn,
 };
 pub use signal::{signal, Signal};
 pub use temp::{sensor_name, Temperature};
@@ -105,10 +105,14 @@ pub struct Status {
 
 pub fn status(at: &AtHandle, cfg: &Config) -> Status {
     let ready = at.run(AtPriority::Normal, cfg, |p, _| p.command(at::at_cmd::AT)).is_ok();
+    let info = info::info(at, cfg);
+    let signal = signal::signal(at, cfg);
+    let mut pdp = pdp::pdp(at, AtPriority::Normal, cfg);
+    pdp.enrich_apn_meta(cfg, &info.imsi);
     Status {
-        info: info::info(at, cfg),
-        signal: signal::signal(at, cfg),
-        pdp: pdp::pdp(at, AtPriority::Normal, cfg),
+        info,
+        signal,
+        pdp,
         temperature: temp::temperature(at, cfg),
         at_port: cfg.at_port.clone(),
         at_ready: ready,
