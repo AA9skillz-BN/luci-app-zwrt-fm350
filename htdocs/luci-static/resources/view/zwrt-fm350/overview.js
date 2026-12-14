@@ -326,27 +326,48 @@ return view.extend({
 				});
 			}
 
-			var neighbors = Array.isArray(sig.neighbors) ? sig.neighbors : [];
+			var neighbors = Array.isArray(sig.neighbors) ? sig.neighbors.slice() : [];
 			neighWrap.innerHTML = '';
 			if (neighbors.length > 0) {
-				var rows = neighbors.slice(0, 6).map(function(n) {
+				neighbors.sort(function(a, b) {
+					var ra = (a.rsrp != null) ? Number(a.rsrp) : -999;
+					var rb = (b.rsrp != null) ? Number(b.rsrp) : -999;
+					return rb - ra;
+				});
+				var servRsrp = (sig.rsrp != null) ? Number(sig.rsrp) : null;
+				var rows = neighbors.slice(0, 8).map(function(n) {
+					var nr = (n.rsrp != null) ? Number(n.rsrp) : null;
+					var nPct = nr != null ? Math.max(6, Math.min(100, Math.round((nr + 130) * 100 / 70))) : 0;
+					var nCls = nr == null ? '' : (nr >= -85 ? 'is-ok' : (nr >= -100 ? '' : (nr >= -112 ? 'is-warn' : 'is-err')));
+					var delta = (nr != null && servRsrp != null && nr > servRsrp) ? (' +' + (nr - servRsrp) + 'dB') : '';
+					var rsrpCell = E('td', { 'class': 'zf-mono' }, [
+						E('div', { 'class': 'zf-neigh-bar-wrap' }, [
+							E('span', { 'class': 'zf-neigh-val' }, (nr != null ? (nr + ' dBm') : '—') + delta),
+							E('div', { 'class': 'zf-bar-track zf-neigh-track' }, [
+								E('div', { 'class': 'zf-bar-fill ' + nCls, 'style': 'width:' + nPct + '%' }, '')
+							])
+						])
+					]);
 					return E('tr', {}, [
 						E('td', {}, n.rat || '—'),
 						E('td', { 'class': 'zf-mono' }, n.band || '—'),
 						E('td', { 'class': 'zf-mono' }, n.pci || '—'),
 						E('td', { 'class': 'zf-mono' }, n.arfcn || '—'),
-						E('td', { 'class': 'zf-mono' }, n.rsrp != null ? (n.rsrp + ' dBm') : '—')
+						rsrpCell
 					]);
 				});
 				neighWrap.appendChild(E('div', { 'class': 'zf-subcard', 'style': 'margin-top:12px' }, [
 					E('div', { 'class': 'zf-subcard-head' }, [
-						E('strong', {}, '邻区测量 (' + neighbors.length + ')'),
-						E('span', { 'class': 'zf-pill' }, 'GTCCINFO')
+						E('strong', {}, '邻区信号对比 (' + neighbors.length + ')'),
+						E('div', { 'style': 'display:flex;align-items:center;gap:6px' }, [
+							servRsrp != null ? E('span', { 'class': 'zf-pill is-brand zf-mono' }, '主小区 ' + servRsrp + ' dBm') : null,
+							E('span', { 'class': 'zf-pill' }, 'GTCCINFO')
+						].filter(Boolean))
 					]),
 					E('div', { 'class': 'zf-subcard-body', 'style': 'padding:6px 10px' }, [
 						E('table', { 'class': 'zf-table' }, [
 							E('thead', {}, [E('tr', {}, [
-								E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, 'RSRP')
+								E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, 'RSRP 强度对比')
 							])]),
 							E('tbody', {}, rows)
 						])

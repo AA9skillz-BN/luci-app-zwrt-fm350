@@ -744,3 +744,69 @@
 @media (max-width: 560px) {
 	.zf-kpi-grid, .zf-temp-grid { grid-template-columns: 1fr; }
 }
+
+/* v1.0.4: SMS Category Filter & Neighbor Cell RSRP Bar */
+.zf-sms-filter {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 10px;
+}
+.zf-sms-filter-btn {
+	padding: 4px 9px;
+	border-radius: 999px;
+	border: 1px solid var(--zf-border);
+	background: var(--zf-bg);
+	color: var(--zf-muted);
+	font-size: 11.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all .15s;
+}
+.zf-sms-filter-btn:hover {
+	color: var(--zf-fg);
+	border-color: color-mix(in srgb, var(--zf-brand) 45%, transparent);
+}
+.zf-sms-filter-btn.is-active {
+	background: color-mix(in srgb, var(--zf-brand) 16%, var(--zf-bg));
+	border-color: var(--zf-brand);
+	color: var(--zf-brand);
+}
+
+.zf-neigh-bar-wrap {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.zf-neigh-val {
+	min-width: 86px;
+	font-size: 11.5px;
+	font-weight: 600;
+}
+.zf-neigh-track {
+	flex: 1 1 70px;
+	min-width: 60px;
+	height: 6px;
+}
+
+/* v1.0.4: Compact Density Support (luci-theme-zwrt v1.4.0+) */
+html[data-density="compact"] .zf-page {
+	gap: 10px;
+}
+html[data-density="compact"] .zf-card {
+	padding: 12px 14px;
+}
+html[data-density="compact"] .zf-kpi-grid,
+html[data-density="compact"] .zf-grid-2,
+html[data-density="compact"] .zf-form-grid {
+	gap: 8px;
+}
+html[data-density="compact"] .zf-subcard-head {
+	padding: 8px 12px;
+}
+html[data-density="compact"] .zf-subcard-body {
+	padding: 10px 12px;
+}
+html[data-density="compact"] .zf-thread-item {
+	padding: 7px 10px;
+}

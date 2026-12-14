@@ -23,6 +23,18 @@ function normalizeNumber(num) {
 	return String(num || '').trim() || '未知号码';
 }
 
+function classifyThread(t) {
+	if (t.otp)
+		return 'otp';
+	var num = String(t.number || '').replace(/^\+?86/, '');
+	if (/^(10000|10001|10010|10086|10099|106[0-9]{2,})$/.test(num))
+		return 'carrier';
+	var body = String(t.latestText || '');
+	if (/(中国电信|中国移动|中国联通|中国广电|话费|流量提醒|余额|账单|套餐)/.test(body))
+		return 'carrier';
+	return 'other';
+}
+
 function buildThreads(entries) {
 	var map = {};
 	(entries || []).forEach(function(item) {
@@ -83,6 +95,7 @@ return view.extend({
 			smscRaw: (smscRes.ok && smscRes.result) ? String(smscRes.result) : '',
 			selected: '',
 			composingNew: false,
+			category: 'all',
 			archiveByNum: {}
 		};
 
@@ -114,6 +127,12 @@ return view.extend({
 		var btnRefreshSms = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '刷新短信');
 		var btnNewChat = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm zf-btn-primary' }, '+ 新建短信');
 		var btnSaveSmsc = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '保存短信中心');
+		var selPruneKeep = E('select', { 'class': 'zf-select', 'style': 'width:auto;padding:4px 26px 4px 8px;font-size:12px' }, [
+			E('option', { 'value': '10' }, '保留最新 10 条'),
+			E('option', { 'value': '20', 'selected': 'selected' }, '保留最新 20 条'),
+			E('option', { 'value': '30' }, '保留最新 30 条')
+		]);
+		var btnPruneOld = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm zf-btn-danger' }, '清理旧短信');
 
 		var topBar = E('div', { 'class': 'zf-card' }, [
 			E('div', { 'class': 'zf-card-head', 'style': 'margin-bottom:10px' }, [
@@ -122,7 +141,7 @@ return view.extend({
 					E('span', { 'class': 'zf-pill is-brand' }, 'SIM 存储'),
 					storageText
 				]),
-				E('div', { 'class': 'zf-actions' }, [btnRefreshSms, btnNewChat])
+				E('div', { 'class': 'zf-actions' }, [selPruneKeep, btnPruneOld, btnRefreshSms, btnNewChat])
 			]),
 			E('div', { 'class': 'zf-bar-track', 'style': 'margin-bottom:12px' }, [storageFill]),
 			E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px' }, [
@@ -136,6 +155,7 @@ return view.extend({
 		]);
 
 		/* ---- Split Conversation Layout ---- */
+		var filterBarEl = E('div', { 'class': 'zf-sms-filter', 'role': 'tablist', 'aria-label': '短信分类筛选' });
 		var threadListEl = E('div', { 'class': 'zf-sms-threads' });
 		var threadCountPill = E('span', { 'class': 'zf-pill' }, '0 个会话');
 		var chatTitleEl = E('strong', {}, '选择左侧会话或新建短信');
@@ -179,15 +199,44 @@ return view.extend({
 
 		function renderAllThreads() {
 			renderStorage();
-			var threads = buildThreads(state.entries);
+			var allThreads = buildThreads(state.entries);
+			var counts = { all: allThreads.length, otp: 0, carrier: 0, other: 0 };
+			allThreads.forEach(function(t) {
+				t.category = classifyThread(t);
+				counts[t.category] = (counts[t.category] || 0) + 1;
+			});
+
+			filterBarEl.innerHTML = '';
+			[
+				['all', '全部'],
+				['otp', '验证码'],
+				['carrier', '运营商'],
+				['other', '其他']
+			].forEach(function(pair) {
+				var key = pair[0];
+				var btn = E('button', {
+					'type': 'button',
+					'class': 'zf-sms-filter-btn' + (state.category === key ? ' is-active' : ''),
+					'click': function() {
+						state.category = key;
+						renderAllThreads();
+					}
+				}, pair[1] + ' (' + (counts[key] || 0) + ')');
+				filterBarEl.appendChild(btn);
+			});
+
+			var threads = state.category === 'all'
+				? allThreads
+				: allThreads.filter(function(t) { return t.category === state.category; });
+
 			threadCountPill.textContent = threads.length + ' 个会话';
 			threadListEl.innerHTML = '';
 
-			if (!state.composingNew && !state.selected && threads.length)
+			if (!state.composingNew && threads.length && !threads.some(function(t) { return t.number === state.selected; }))
 				state.selected = threads[0].number;
 
 			if (!threads.length) {
-				threadListEl.appendChild(E('div', { 'style': 'padding:18px 10px;text-align:center;color:var(--zf-muted);font-size:12.5px' }, 'SIM 卡暂无短信'));
+				threadListEl.appendChild(E('div', { 'style': 'padding:18px 10px;text-align:center;color:var(--zf-muted);font-size:12.5px' }, state.category === 'all' ? 'SIM 卡暂无短信' : '当前分类下暂无会话'));
 			} else {
 				threads.forEach(function(t) {
 					var active = !state.composingNew && state.selected === t.number;
@@ -325,6 +374,39 @@ return view.extend({
 		}
 
 		btnRefreshSms.addEventListener('click', refreshSms);
+		btnPruneOld.addEventListener('click', function() {
+			var keep = Number(selPruneKeep.value || 20);
+			var indexed = state.entries.filter(function(e) { return e && e.index != null; });
+			if (indexed.length <= keep) {
+				setBanner('当前 SIM 卡仅 ' + indexed.length + ' 条短信，未超过保留上限 (' + keep + ' 条)，无需清理。', 'is-ok');
+				return;
+			}
+			var sorted = indexed.slice().sort(function(a, b) {
+				var ta = String(a.time || '');
+				var tb = String(b.time || '');
+				if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
+				return Number(a.index || 0) - Number(b.index || 0);
+			});
+			var toDelete = sorted.slice(0, sorted.length - keep).map(function(e) { return Number(e.index); });
+			api.confirmModal(
+				'清理 SIM 卡旧短信',
+				'将删除最旧的 ' + toDelete.length + ' 条 SIM 卡短信，保留最新的 ' + keep + ' 条。',
+				'删除后无法从 SIM 卡恢复（本地发件归档不受影响）。',
+				'确认清理',
+				true
+			).then(function(ok) {
+				if (!ok) return;
+				btnPruneOld.disabled = true;
+				return api.sms('delete', { indices: toDelete }).then(function(r) {
+					btnPruneOld.disabled = false;
+					if (r && r.ok) {
+						setBanner('✓ 已清理 ' + (r.deleted || toDelete.length) + ' 条旧短信，释放 SIM 卡存储空间。', 'is-ok');
+						return refreshSms();
+					}
+					setBanner('清理旧短信失败：' + (r && r.error || '未知错误'), 'is-err');
+				});
+			});
+		});
 		btnNewChat.addEventListener('click', function() {
 			state.composingNew = true;
 			state.selected = '';
@@ -401,7 +483,7 @@ return view.extend({
 					E('strong', {}, '会话列表'),
 					threadCountPill
 				]),
-				E('div', { 'class': 'zf-subcard-body' }, [threadListEl])
+				E('div', { 'class': 'zf-subcard-body' }, [filterBarEl, threadListEl])
 			]),
 			E('div', { 'class': 'zf-subcard' }, [
 				E('div', { 'class': 'zf-subcard-head' }, [

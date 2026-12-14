@@ -145,6 +145,16 @@ class PackageContractTests(unittest.TestCase):
         ov = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
         self.assertIn("zwrt_fm350_overview_v1", ov)
         self.assertIn("typeof sessionStorage", ov)
+        self.assertIn("zf-neigh-bar-wrap", ov)
+
+    def test_sms_filter_prune_and_compact_density_contracts(self):
+        sms = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/sms.js").read_text(encoding="utf-8")
+        self.assertIn("classifyThread", sms)
+        self.assertIn("zf-sms-filter", sms)
+        self.assertIn("btnPruneOld", sms)
+        css = (ROOT / "htdocs/luci-static/resources/zwrt-fm350/fm350.css").read_text(encoding="utf-8")
+        self.assertIn('html[data-density="compact"]', css)
+        self.assertIn(".zf-neigh-bar-wrap", css)
 
     def test_license_and_cargo_lock_present(self):
         self.assertTrue((ROOT / "LICENSE").is_file())
