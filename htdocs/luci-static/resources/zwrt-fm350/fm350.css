@@ -810,3 +810,129 @@ html[data-density="compact"] .zf-subcard-body {
 html[data-density="compact"] .zf-thread-item {
 	padding: 7px 10px;
 }
+
+/* v1.1.0: Lock Pill, RF Diagnostics, CA Bandwidth Bar, Presets & Toggle Grid */
+.zf-lock-pill {
+	text-decoration: none;
+	cursor: pointer;
+	transition: transform .15s ease, filter .15s ease;
+}
+.zf-lock-pill:hover {
+	transform: translateY(-1px);
+	filter: brightness(1.08);
+}
+.zf-diag-banner {
+	justify-content: space-between;
+	align-items: center;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+.zf-bw-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 8px;
+}
+.zf-bw-lbl {
+	font-size: 11px;
+	color: var(--zf-muted);
+	white-space: nowrap;
+}
+.zf-chip.is-ok {
+	border-color: color-mix(in srgb, var(--zf-ok) 45%, transparent);
+	color: var(--zf-ok);
+}
+.zf-chip.is-err {
+	border-color: color-mix(in srgb, var(--zf-err) 45%, transparent);
+	color: var(--zf-err);
+}
+.zf-btn-xs {
+	padding: 3px 8px;
+	font-size: 11px;
+	border-radius: 6px;
+}
+.zf-toggle-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+	margin-top: 10px;
+}
+.zf-toggle-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 10px;
+	border-radius: 9px;
+	border: 1px solid var(--zf-border);
+	background: color-mix(in srgb, var(--zf-bg) 70%, transparent);
+	font-size: 12px;
+	font-weight: 500;
+}
+.zf-preset-strip {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 12px;
+}
+.zf-preset-lbl {
+	font-size: 11.5px;
+	font-weight: 600;
+	color: var(--zf-muted);
+}
+.zf-preset-btn {
+	padding: 4px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--zf-border);
+	background: var(--zf-bg);
+	color: var(--zf-fg);
+	font-size: 11.5px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: all .15s ease;
+}
+.zf-preset-btn:hover {
+	border-color: var(--zf-brand);
+	color: var(--zf-brand);
+	background: color-mix(in srgb, var(--zf-brand) 10%, var(--zf-bg));
+}
+.zf-band-chip.is-serving {
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--zf-ok) 55%, transparent);
+}
+.zf-serving-dot {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--zf-ok);
+	margin-right: 5px;
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--zf-ok) 25%, transparent);
+	vertical-align: middle;
+}
+.zf-cmd-preview {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 12px;
+	padding: 8px 12px;
+	border-radius: 10px;
+	border: 1px dashed var(--zf-border);
+	background: color-mix(in srgb, var(--zf-bg) 60%, transparent);
+	font-size: 12px;
+}
+.zf-cmd-lbl {
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--zf-muted);
+}
+.zf-cmd-preview code {
+	font-weight: 700;
+	color: var(--zf-brand);
+	background: transparent;
+	padding: 0;
+}
+@media (max-width: 640px) {
+	.zf-toggle-grid { grid-template-columns: 1fr; }
+}

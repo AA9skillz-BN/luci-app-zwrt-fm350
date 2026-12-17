@@ -156,6 +156,25 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn('html[data-density="compact"]', css)
         self.assertIn(".zf-neigh-bar-wrap", css)
 
+    def test_v110_band_presets_diagnostics_and_neighbor_lock_contracts(self):
+        api_js = (ROOT / "htdocs/luci-static/resources/zwrt-fm350/api.js").read_text(encoding="utf-8")
+        self.assertIn("parseGtactLock", api_js)
+        self.assertIn("decodeCellId", api_js)
+        ov = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/overview.js").read_text(encoding="utf-8")
+        self.assertIn("zf-lock-pill", ov)
+        self.assertIn("zf-diag-banner", ov)
+        self.assertIn("zf-bw-row", ov)
+        self.assertIn("一键安全锁小区", ov)
+        dial = (ROOT / "htdocs/luci-static/resources/view/zwrt-fm350/dial.js").read_text(encoding="utf-8")
+        self.assertIn("BAND_PRESETS", dial)
+        self.assertIn("zf-preset-strip", dial)
+        self.assertIn("zf-cmd-preview", dial)
+        self.assertIn("zf-toggle-grid", dial)
+        self.assertIn("zf-serving-dot", dial)
+        css = (ROOT / "htdocs/luci-static/resources/zwrt-fm350/fm350.css").read_text(encoding="utf-8")
+        for cls in [".zf-lock-pill", ".zf-diag-banner", ".zf-bw-row", ".zf-toggle-grid", ".zf-preset-strip", ".zf-serving-dot", ".zf-cmd-preview"]:
+            self.assertIn(cls, css)
+
     def test_license_and_cargo_lock_present(self):
         self.assertTrue((ROOT / "LICENSE").is_file())
         self.assertTrue((ROOT / "rust/Cargo.toml").is_file())

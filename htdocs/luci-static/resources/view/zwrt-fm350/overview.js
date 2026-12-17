@@ -73,6 +73,7 @@ return view.extend({
 
 		var errBanner = E('div', { 'class': 'zf-banner is-err', 'style': 'display:none' }, '');
 		var safeBanner = E('div', { 'class': 'zf-banner is-warn', 'style': 'display:none' }, '');
+		var rfDiagBanner = E('div', { 'class': 'zf-banner is-warn zf-diag-banner', 'style': 'display:none' }, '');
 
 		/* ---- Hero Banner ---- */
 		var sigBars = [1, 2, 3, 4, 5].map(function(i) {
@@ -82,6 +83,11 @@ return view.extend({
 		var heroTitle = E('h2', { 'class': 'zf-hero-title' }, 'ZWRT 5G 模组中心');
 		var pillRat = E('span', { 'class': 'zf-pill is-brand' }, '—');
 		var pillOnline = E('span', { 'class': 'zf-pill' }, '检测中');
+		var pillLock = E('a', {
+			'class': 'zf-pill zf-lock-pill',
+			'href': L.url('admin/modem/fm350/dial'),
+			'title': '点击前往锁频与拨号设置'
+		}, '选频读取中');
 		var heroSub = E('div', { 'class': 'zf-hero-sub' }, '');
 
 		var btnHunt = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm' }, '🎯 寻星模式 (2s)');
@@ -92,7 +98,7 @@ return view.extend({
 			E('div', { 'class': 'zf-hero-left' }, [
 				sigOrb,
 				E('div', { 'style': 'min-width:0' }, [
-					E('div', { 'class': 'zf-hero-title-row' }, [heroTitle, pillRat, pillOnline]),
+					E('div', { 'class': 'zf-hero-title-row' }, [heroTitle, pillRat, pillOnline, pillLock]),
 					heroSub
 				])
 			]),
@@ -189,6 +195,24 @@ return view.extend({
 		var lastNet = null;
 		var lastTraffic = null;
 		var lastSafe = null;
+		var lastLockInfo = null;
+
+		function renderLockPill(info) {
+			if (!info) {
+				pillLock.className = 'zf-pill zf-lock-pill';
+				pillLock.textContent = '自动选频';
+				return;
+			}
+			if (info.isLocked) {
+				pillLock.className = 'zf-pill is-warn zf-lock-pill';
+				pillLock.textContent = '🔒 ' + info.bandNames.join('/');
+				pillLock.title = '当前已锁频：' + info.summary + '（点击修改或恢复全频）';
+			} else {
+				pillLock.className = 'zf-pill is-ok zf-lock-pill';
+				pillLock.textContent = info.ratLabel + ' · 全频';
+				pillLock.title = '当前选网模式：' + info.summary + '（点击调整）';
+			}
+		}
 
 		function renderSafeBanner(sl) {
 			if (!sl || !sl.pending) {
@@ -260,6 +284,33 @@ return view.extend({
 				heroSub.appendChild(E('span', { 'class': 'zf-chip zf-mono' }, 'FW: ' + info.firmware));
 			}
 
+			/* Smart RF Diagnostic Banner */
+			var sinrVal = sig.sinr != null ? Number(sig.sinr) : null;
+			var rsrpVal = sig.rsrp != null ? Number(sig.rsrp) : null;
+			if (sinrVal != null && sinrVal < 5) {
+				rfDiagBanner.innerHTML = '';
+				rfDiagBanner.className = 'zf-banner is-err zf-diag-banner';
+				rfDiagBanner.style.display = 'flex';
+				rfDiagBanner.appendChild(E('span', {},
+					'⚠️ 射频干扰告警：当前 ' + (sig.band || '频段') + ' 信噪比仅 ' + sinrVal + ' dB（< 5 dB），易出现高延迟或公网假死断流；建议避开该频段或微调天线位置。'));
+				rfDiagBanner.appendChild(E('a', {
+					'class': 'zf-btn zf-btn-sm zf-btn-primary',
+					'href': L.url('admin/modem/fm350/dial')
+				}, '前往锁频优化 →'));
+			} else if (rsrpVal != null && rsrpVal < -112) {
+				rfDiagBanner.innerHTML = '';
+				rfDiagBanner.className = 'zf-banner is-warn zf-diag-banner';
+				rfDiagBanner.style.display = 'flex';
+				rfDiagBanner.appendChild(E('span', {},
+					'⚠️ 弱覆盖提示：当前 ' + (sig.band || '频段') + ' 信号强度 ' + rsrpVal + ' dBm，建议调整摆放位置或切换信号更稳的频段。'));
+				rfDiagBanner.appendChild(E('a', {
+					'class': 'zf-btn zf-btn-sm',
+					'href': L.url('admin/modem/fm350/dial')
+				}, '锁频设置 →'));
+			} else {
+				rfDiagBanner.style.display = 'none';
+			}
+
 			/* KPIs */
 			var rsrp = sig.rsrp;
 			kRsrp.val.textContent = rsrp != null ? (rsrp + ' dBm') : '—';
@@ -267,16 +318,17 @@ return view.extend({
 			kRsrp.badge.textContent = sig.overall != null ? (sig.overall_grade + ' ' + sig.overall) : '—';
 			var rsrpPct = rsrp != null ? Math.max(0, Math.min(100, Math.round((rsrp + 130) * 100 / 70))) : 0;
 			kRsrp.barFill.style.width = rsrpPct + '%';
-			kRsrp.barFill.className = 'zf-bar-fill ' + (rsrpPct >= 65 ? 'is-ok' : (rsrpPct >= 35 ? '' : 'is-warn'));
+			kRsrp.barFill.className = 'zf-bar-fill ' + (rsrp == null ? '' : (rsrp >= -85 ? 'is-ok' : (rsrp >= -105 ? '' : (rsrp >= -112 ? 'is-warn' : 'is-err'))));
 			kRsrp.sub.textContent = 'PCI ' + (sig.pci || '—') + ' · ARFCN ' + (sig.arfcn || '—');
 
 			kSinr.val.textContent = sig.sinr != null ? (sig.sinr + ' dB') : '—';
-			kSinr.badge.className = 'zf-pill ' + (sig.rsrq_grade === '优' || sig.rsrq_grade === '良' ? 'is-ok' : 'is-warn');
+			var sinrCls = sinrVal == null ? 'is-warn' : (sinrVal >= 13 ? 'is-ok' : (sinrVal >= 5 ? 'is-brand' : 'is-err'));
+			kSinr.badge.className = 'zf-pill ' + (sinrVal != null && sinrVal < 5 ? 'is-err' : (sig.rsrq_grade === '优' || sig.rsrq_grade === '良' ? 'is-ok' : 'is-warn'));
 			kSinr.badge.textContent = 'RSRQ ' + (sig.rsrq != null ? (sig.rsrq + ' dB') : '—');
 			var sinrPct = sig.sinr != null ? Math.max(0, Math.min(100, Math.round((sig.sinr + 10) * 100 / 40))) : 0;
 			kSinr.barFill.style.width = sinrPct + '%';
-			kSinr.barFill.className = 'zf-bar-fill ' + (sinrPct >= 55 ? 'is-ok' : 'is-warn');
-			kSinr.sub.textContent = sig.reg_state || sig.source || '—';
+			kSinr.barFill.className = 'zf-bar-fill ' + (sinrCls === 'is-brand' ? '' : sinrCls);
+			kSinr.sub.textContent = (sinrVal != null && sinrVal < 5 ? '⚠️ 强干扰 · ' : '') + (sig.reg_state || sig.source || '—');
 
 			var tPeak = temp.peak != null ? temp.peak : temp.modem;
 			kTemp.val.textContent = tPeak != null ? (tPeak.toFixed(1) + ' °C') : '—';
@@ -304,9 +356,13 @@ return view.extend({
 			} else {
 				carriers.forEach(function(c) {
 					var isPcc = String(c.role || '').indexOf('PCC') === 0;
+					var bwNum = parseFloat(String(c.bandwidth || '').replace(/[^\d.]/g, '')) || 0;
+					var bwPct = bwNum > 0 ? Math.max(12, Math.min(100, Math.round(bwNum))) : 0;
+					var cSinr = c.sinr != null ? Number(c.sinr) : null;
+					var sinrTagCls = cSinr == null ? '' : (cSinr >= 13 ? ' is-ok' : (cSinr < 5 ? ' is-err' : ''));
 					caWrap.appendChild(E('div', { 'class': 'zf-subcard ' + (isPcc ? 'is-accent' : '') }, [
 						E('div', { 'class': 'zf-subcard-head' }, [
-							E('div', { 'style': 'display:flex;align-items:center;gap:8px' }, [
+							E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
 								E('span', { 'class': 'zf-pill ' + (isPcc ? 'is-brand' : 'is-ok') }, c.role || 'PCC'),
 								E('strong', {}, [c.rat, c.band, c.bandwidth].filter(Boolean).join(' · ') || '—')
 							]),
@@ -314,14 +370,20 @@ return view.extend({
 								c.rsrp != null ? (c.rsrp + ' dBm') : '—')
 						]),
 						E('div', { 'class': 'zf-subcard-body' }, [
+							bwPct > 0 ? E('div', { 'class': 'zf-bw-row' }, [
+								E('span', { 'class': 'zf-bw-lbl zf-mono' }, '频谱带宽 ' + c.bandwidth),
+								E('div', { 'class': 'zf-bar-track', 'style': 'flex:1' }, [
+									E('div', { 'class': 'zf-bar-fill ' + (isPcc ? '' : 'is-ok'), 'style': 'width:' + bwPct + '%' }, '')
+								])
+							]) : null,
 							E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px' }, [
 								E('span', { 'class': 'zf-chip zf-mono' }, 'PCI: ' + (c.pci || '—')),
 								E('span', { 'class': 'zf-chip zf-mono' }, 'ARFCN: ' + (c.arfcn || '—')),
-								c.sinr != null ? E('span', { 'class': 'zf-chip zf-mono' }, 'SINR: ' + c.sinr + ' dB') : null,
+								c.sinr != null ? E('span', { 'class': 'zf-chip zf-mono' + sinrTagCls }, 'SINR: ' + c.sinr + ' dB') : null,
 								c.rsrq != null ? E('span', { 'class': 'zf-chip zf-mono' }, 'RSRQ: ' + c.rsrq + ' dB') : null,
 								c.dl_mimo ? E('span', { 'class': 'zf-chip zf-mono' }, 'MIMO: ' + c.dl_mimo) : null
 							].filter(Boolean))
-						])
+						].filter(Boolean))
 					]));
 				});
 			}
@@ -332,28 +394,66 @@ return view.extend({
 				neighbors.sort(function(a, b) {
 					var ra = (a.rsrp != null) ? Number(a.rsrp) : -999;
 					var rb = (b.rsrp != null) ? Number(b.rsrp) : -999;
-					return rb - ra;
+					if (ra !== rb) return rb - ra;
+					var qa = (a.rsrq != null) ? Number(a.rsrq) : -999;
+					var qb = (b.rsrq != null) ? Number(b.rsrq) : -999;
+					return qb - qa;
 				});
 				var servRsrp = (sig.rsrp != null) ? Number(sig.rsrp) : null;
 				var rows = neighbors.slice(0, 8).map(function(n) {
 					var nr = (n.rsrp != null) ? Number(n.rsrp) : null;
-					var nPct = nr != null ? Math.max(6, Math.min(100, Math.round((nr + 130) * 100 / 70))) : 0;
-					var nCls = nr == null ? '' : (nr >= -85 ? 'is-ok' : (nr >= -100 ? '' : (nr >= -112 ? 'is-warn' : 'is-err')));
+					var nq = (n.rsrq != null) ? Number(n.rsrq) : null;
+					var nPct = nr != null
+						? Math.max(6, Math.min(100, Math.round((nr + 130) * 100 / 70)))
+						: (nq != null ? Math.max(6, Math.min(100, Math.round((nq + 25) * 100 / 22))) : 0);
+					var nCls = nr != null
+						? (nr >= -85 ? 'is-ok' : (nr >= -100 ? '' : (nr >= -112 ? 'is-warn' : 'is-err')))
+						: (nq != null ? (nq >= -12 ? 'is-ok' : (nq >= -16 ? '' : 'is-warn')) : '');
 					var delta = (nr != null && servRsrp != null && nr > servRsrp) ? (' +' + (nr - servRsrp) + 'dB') : '';
+					var valTxt = nr != null ? (nr + ' dBm' + delta) : (nq != null ? ('RSRQ ' + nq + ' dB') : '—');
 					var rsrpCell = E('td', { 'class': 'zf-mono' }, [
 						E('div', { 'class': 'zf-neigh-bar-wrap' }, [
-							E('span', { 'class': 'zf-neigh-val' }, (nr != null ? (nr + ' dBm') : '—') + delta),
+							E('span', { 'class': 'zf-neigh-val' }, valTxt),
 							E('div', { 'class': 'zf-bar-track zf-neigh-track' }, [
 								E('div', { 'class': 'zf-bar-fill ' + nCls, 'style': 'width:' + nPct + '%' }, '')
 							])
 						])
 					]);
+					var canLock = !!(n.arfcn && n.pci);
+					var lockBtn = canLock ? E('button', {
+						'type': 'button',
+						'class': 'zf-btn zf-btn-xs',
+						'title': '使用 60s 安全回滚锁定此小区',
+						'click': function() {
+							var ratCode = /4g|lte/i.test(String(n.rat || '')) ? '7' : '11';
+							var argsStr = ['1', ratCode, '0', String(n.arfcn), String(n.pci)].join(',');
+							api.confirmModal(
+								'一键安全锁小区',
+								'将锁定至 ' + (n.band || n.rat || '小区') + '（ARFCN ' + n.arfcn + ' · PCI ' + n.pci + '），执行 AT+EMMCHLCK=' + argsStr + '。',
+								'已启用 60 秒安全回滚：若锁定后网络不通或未点击确认，模组将自动解除锁定。',
+								'安全锁定',
+								false
+							).then(function(ok) {
+								if (!ok) return;
+								api.lockSafe('cell', argsStr, 60).then(function(r) {
+									if (r && r.ok) {
+										if (r.safe_lock) renderSafeBanner(r.safe_lock);
+										refresh(true);
+									} else {
+										errBanner.style.display = 'flex';
+										errBanner.textContent = '⚠️ 锁小区失败：' + ((r && r.error) || '未知错误');
+									}
+								});
+							});
+						}
+					}, '📌 锁小区') : E('span', { 'style': 'color:var(--zf-muted)' }, '—');
 					return E('tr', {}, [
 						E('td', {}, n.rat || '—'),
 						E('td', { 'class': 'zf-mono' }, n.band || '—'),
 						E('td', { 'class': 'zf-mono' }, n.pci || '—'),
 						E('td', { 'class': 'zf-mono' }, n.arfcn || '—'),
-						rsrpCell
+						rsrpCell,
+						E('td', { 'style': 'text-align:right;white-space:nowrap' }, [lockBtn])
 					]);
 				});
 				neighWrap.appendChild(E('div', { 'class': 'zf-subcard', 'style': 'margin-top:12px' }, [
@@ -367,7 +467,7 @@ return view.extend({
 					E('div', { 'class': 'zf-subcard-body', 'style': 'padding:6px 10px' }, [
 						E('table', { 'class': 'zf-table' }, [
 							E('thead', {}, [E('tr', {}, [
-								E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, 'RSRP 强度对比')
+								E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, '信号对比'), E('th', { 'style': 'text-align:right' }, '操作')
 							])]),
 							E('tbody', {}, rows)
 						])
@@ -402,6 +502,7 @@ return view.extend({
 			var bearerApn = pdp.apn || pdp.apn_auto_resolved || pdp.bearer_apn || '—';
 			var apnModeTag = pdp.apn_mode === 'auto' ? ' [自动匹配]' : '';
 			var ttlTag = (net.ttl_active && Number(net.ttl_fix || 0) >= 16) ? (' · TTL/HL=' + net.ttl_fix) : '';
+			var decodedNode = api.decodeCellId(sig.cid, sig.rat);
 			var kvPairs = [
 				['厂商 / 型号', (info.manufacturer || 'Fibocom') + ' · ' + (info.model || 'FM350-GL')],
 				['模组固件', info.firmware || '—'],
@@ -409,7 +510,7 @@ return view.extend({
 				['IMSI / ICCID', secret(info.imsi) + ' / ' + secret(info.iccid)],
 				['数据承载', 'CID ' + (pdp.cid || '—') + ' · ' + bearerApn + apnModeTag + ' (' + (pdp.pdp_type || '—') + ')'],
 				['数据网卡 / DNS', (net.dev || tr.dev || '—') + ttlTag + ' · ' + ((net.dns && net.dns.length ? net.dns : pdp.dns || []).join(', ') || '—')],
-				['LAC / Cell ID', (sig.lac || '—') + ' / ' + (sig.cid || '—')]
+				['TAC / 基站 ID', (sig.lac || '—') + ' / ' + (sig.cid || '—') + (decodedNode ? (' (' + decodedNode + ')') : '')]
 			];
 			infoKv.innerHTML = '';
 			kvPairs.forEach(function(pair) {
@@ -506,6 +607,13 @@ return view.extend({
 		});
 
 		ingestResponses(statusEnv, histEnv, netEnv, trEnv);
+		/* 异步拉取当前锁频状态，不阻塞首屏秒开 */
+		api.lockStatus().then(function(lr) {
+			if (lr && lr.ok && lr.lock) {
+				lastLockInfo = api.parseGtactLock(lr.lock);
+				renderLockPill(lastLockInfo);
+			}
+		});
 		if (fromCache) {
 			/* SWR 缓存首帧秒出后，异步拉取实时状态并无感更新 */
 			refresh(false);
@@ -518,6 +626,7 @@ return view.extend({
 			errBanner,
 			safeBanner,
 			heroCard,
+			rfDiagBanner,
 			kpiGrid,
 			scopeCard,
 			detailGrid

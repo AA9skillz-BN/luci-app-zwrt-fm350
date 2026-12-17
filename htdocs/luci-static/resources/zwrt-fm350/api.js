@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 
-var ZWRT_FM350_VER = '1.0.4';
+var ZWRT_FM350_VER = '1.1.0';
 
 var rpcPing = rpc.declare({ object: 'luci.fm350', method: 'ping', expect: {} });
 var rpcStatus = rpc.declare({ object: 'luci.fm350', method: 'status', params: ['fresh'], expect: {} });
@@ -194,6 +194,79 @@ function makeToggle(inputEl) {
 	]);
 }
 
+function bandCodeToName(code) {
+	var c = String(code || '').trim();
+	if (!c) return '';
+	if (/^50\d+$/.test(c)) return 'n' + c.slice(2);
+	var n = Number(c);
+	if (n >= 101 && n <= 199) return 'B' + (n - 100);
+	if (n >= 1 && n <= 20) return 'W' + n;
+	return c;
+}
+
+function parseGtactLock(lockRaw) {
+	var pairs = Array.isArray(lockRaw)
+		? lockRaw
+		: (lockRaw && typeof lockRaw === 'object'
+			? Object.keys(lockRaw).map(function(k) { return [k, lockRaw[k]]; })
+			: []);
+	var line = '';
+	for (var i = 0; i < pairs.length; i++) {
+		var resp = String((pairs[i] && pairs[i][1]) || '');
+		var m = resp.match(/\+GTACT:\s*([^\r\n]+)/);
+		if (m) { line = m[1].trim(); break; }
+	}
+	if (!line) return null;
+	var parts = line.split(',').map(function(s) { return s.trim(); });
+	var rat = parts[0] || '';
+	var p1 = parts[1] || '';
+	var p2 = parts[2] || '';
+	var bands = parts.slice(3).filter(function(s) { return /^\d+$/.test(s) && s !== '0'; });
+	var bandNames = bands.map(bandCodeToName);
+	var ratMap = {
+		'10': '全自动',
+		'20': '5G+4G+3G',
+		'17': '5G+4G 双模',
+		'14': '纯 5G SA',
+		'2': '纯 4G LTE',
+		'1': '纯 3G',
+		'4': '4G+3G',
+		'16': '5G+3G'
+	};
+	var isLocked = bands.length > 0 && bands.length <= 12;
+	var ratLabel = ratMap[rat] || ('RAT ' + rat);
+	var summary = isLocked
+		? (ratLabel + ' · ' + bandNames.join('/'))
+		: (ratLabel + ' (全频)');
+	return {
+		raw: line,
+		rat: rat,
+		p1: p1,
+		p2: p2,
+		bands: bands,
+		bandNames: bandNames,
+		isLocked: isLocked,
+		ratLabel: ratLabel,
+		summary: summary
+	};
+}
+
+function decodeCellId(cidHex, rat) {
+	var s = String(cidHex || '').trim();
+	if (!s || !/^[0-9a-fA-F]+$/.test(s)) return '';
+	var val = parseInt(s, 16);
+	if (!isFinite(val) || val <= 0) return '';
+	var isNr = /5g|nr/i.test(String(rat || ''));
+	if (isNr) {
+		var gnb = Math.floor(val / 16384);
+		var sec = val % 16384;
+		return 'gNB ' + gnb + ' / #' + sec;
+	}
+	var enb = Math.floor(val / 256);
+	var cell = val % 256;
+	return 'eNB ' + enb + ' / #' + cell;
+}
+
 function setBatch(pairs) {
 	var chain = Promise.resolve({ ok: true });
 	pairs.forEach(function(kv) {
@@ -217,6 +290,9 @@ return baseclass.extend({
 	copyText: copyText,
 	confirmModal: confirmModal,
 	makeToggle: makeToggle,
+	bandCodeToName: bandCodeToName,
+	parseGtactLock: parseGtactLock,
+	decodeCellId: decodeCellId,
 	setBatch: setBatch,
 
 	ping: function() { return call(rpcPing, [], 8000); },
