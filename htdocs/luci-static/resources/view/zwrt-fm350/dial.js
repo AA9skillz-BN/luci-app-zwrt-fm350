@@ -375,17 +375,21 @@ return view.extend({
 			var rat = selRat.value;
 			var p1 = selPref.value;
 			var p2 = '';
+			var bands = Object.keys(selectedBands).sort(function(a, b) {
+				return Number(a) - Number(b);
+			});
 			if (rat === '20') {
 				p1 = p1 || '6';
 				p2 = p1 === '6' ? '3' : '6';
-			} else if (rat === '14' && p1 === '3') {
+			} else if (rat === '14') {
 				p1 = '6';
-			} else if (rat === '2' && p1 === '6') {
+				if (bands.length > 0) p2 = '6';
+			} else if (rat === '2') {
 				p1 = '3';
+				if (bands.length > 0) p2 = '3';
 			} else if (rat === '10') {
 				p1 = '';
 			}
-			var bands = Object.keys(selectedBands);
 			var args = bands.length > 0 ? [rat, p1, p2].concat(bands) : (p1 ? [rat, p1] : [rat]);
 			var secs = Math.max(0, Math.min(300, Number(inpSafeSecs.value || 60)));
 			api.confirmModal(

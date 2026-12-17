@@ -42,7 +42,49 @@ pub fn lock_band(at: &AtHandle, cfg: &Config, args: &[String]) -> AtResult<Vec<(
     // 序列，一次失败就意味着白付一次数十秒的断网。手册把合法参数写得很死
     // （rat 枚举、PreferredAct 仅 2/3/6、三模组合表），没理由等到模组报错。
     validate_gtact(args)?;
-    offline_apply(at, cfg, &at_cmd::set_gtact(&args.join(",")))
+    let normalized = normalize_gtact_args(args);
+    offline_apply(at, cfg, &at_cmd::set_gtact(&normalized.join(",")))
+}
+
+/// 针对 FM350-GL 实机固件行为规范化 `AT+GTACT` 参数：
+/// - 单模 NR（`rat=14`）带频段列表时，第 3 位 `<PreferredAct2>` 留空（`14,6,,501,5078`）
+///   会被固件拒收返回 `+CME ERROR: phone failure`，需补齐为 `14,6,6,501,5078`；
+/// - 单模 LTE（`rat=2`）同理补齐 `<PreferredAct1/2>` 为 `3,3`；
+/// - 频段列表按数值升序排列。
+fn normalize_gtact_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|s| s.trim().to_string()).collect();
+    if out.len() <= 3 {
+        return out;
+    }
+    let has_bands = out[3..].iter().any(|s| !s.is_empty());
+    if !has_bands {
+        return out;
+    }
+    match out[0].as_str() {
+        "14" => {
+            if out[1].is_empty() {
+                out[1] = "6".to_string();
+            }
+            if out[2].is_empty() {
+                out[2] = "6".to_string();
+            }
+        }
+        "2" => {
+            if out[1].is_empty() {
+                out[1] = "3".to_string();
+            }
+            if out[2].is_empty() {
+                out[2] = "3".to_string();
+            }
+        }
+        _ => {}
+    }
+    let mut bands: Vec<String> = out[3..].iter().filter(|s| !s.is_empty()).cloned().collect();
+    bands.sort_by_key(|s| s.parse::<u32>().unwrap_or(u32::MAX));
+    bands.dedup();
+    out.truncate(3);
+    out.extend(bands);
+    out
 }
 
 /// 手册 §11.1.14 定义的 `<rat>` 合法枚举。
@@ -218,6 +260,14 @@ pub fn lock_cell(at: &AtHandle, cfg: &Config, args: &[String]) -> AtResult<Vec<(
     offline_apply(at, cfg, &at_cmd::set_emmchclk(&args.join(",")))
 }
 
+/// 判断 AT 回显是否包含模组拒绝错误（`ERROR` / `+CME ERROR` / `+CMS ERROR`）。
+fn at_resp_is_error(resp: &str) -> bool {
+    resp.lines().any(|line| {
+        let t = line.trim();
+        t == "ERROR" || t.starts_with("+CME ERROR") || t.starts_with("+CMS ERROR")
+    })
+}
+
 /// 下电 → 下发 → 上电，返回三条命令的回显。
 ///
 /// CFUN 字面量统一走 [`at_cmd::set_cfun`]，不在本文件重复书写 ——
@@ -228,8 +278,14 @@ fn offline_apply(at: &AtHandle, cfg: &Config, cmd: &str) -> AtResult<Vec<(String
     let on = at_cmd::set_cfun(1);
     let mut out = Vec::new();
     out.push((off.clone(), run(at, cfg, &off).unwrap_or_default()));
-    out.push((cmd.to_string(), run(at, cfg, cmd)?));
+    let cmd_res = run(at, cfg, cmd);
+    // 无论中间指令成功与否，都必须先恢复 CFUN=1，避免模组滞留离线态
     out.push((on.clone(), run(at, cfg, &on).unwrap_or_default()));
+    let resp = cmd_res?;
+    if at_resp_is_error(&resp) {
+        return Err(format!("模组拒绝指令 {}: {}", cmd, resp.trim()));
+    }
+    out.insert(1, (cmd.to_string(), resp));
     Ok(out)
 }
 
@@ -486,5 +542,31 @@ mod tests {
             let e = set_rat_order(&at, &cfg, &[token.to_string()]).unwrap_err();
             assert!(!e.contains("缺少有效制式"), "{} 被误当成非法制式：{}", token, e);
         }
+    }
+
+    #[test]
+    fn normalize_gtact_fills_single_rat_p2_and_sorts_bands() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            normalize_gtact_args(&s(&["14", "6", "", "5078", "501"])),
+            s(&["14", "6", "6", "501", "5078"])
+        );
+        assert_eq!(
+            normalize_gtact_args(&s(&["2", "3", "", "108", "101", "103"])),
+            s(&["2", "3", "3", "101", "103", "108"])
+        );
+        assert_eq!(
+            normalize_gtact_args(&s(&["20", "6", "3", "5078", "501"])),
+            s(&["20", "6", "3", "501", "5078"])
+        );
+        assert_eq!(normalize_gtact_args(&s(&["14", "6"])), s(&["14", "6"]));
+    }
+
+    #[test]
+    fn at_resp_error_detection_catches_cme_and_plain_error() {
+        assert!(at_resp_is_error("+CME ERROR: phone failure\n"));
+        assert!(at_resp_is_error("+CMS ERROR: 500"));
+        assert!(at_resp_is_error("ERROR"));
+        assert!(!at_resp_is_error("+CIREPI: 0,0\nOK"));
     }
 }
