@@ -150,6 +150,7 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
         PortWatch::new(),    // w.5 AT 口
         GtWatch::new(),      // w.6 EIF（留在事件循环，纯内存）
         SshFwdWatch::new(),  // w.7 SSH 转发
+        crate::sms::webhook::AlertTracker::new(), // w.8 5G 运维告警状态跟踪
     );
     let mut last_ssh = tokio::time::Instant::now();
     let mut last_sms_hook = tokio::time::Instant::now()
@@ -248,13 +249,15 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
         {
             let at4 = Arc::clone(&at);
             let c4 = cfg.clone();
+            let alert_tr = w.8;
             let do_sms_hook = c4.webhook_enable
                 && !c4.webhook_url.trim().is_empty()
                 && last_sms_hook.elapsed() >= Duration::from_secs(60);
             if do_sms_hook {
                 last_sms_hook = tokio::time::Instant::now();
             }
-            let _ = rt::blocking_scope(move || {
+            let alert_tr = rt::blocking_scope(move || {
+                let mut alert_tr = alert_tr;
                 let tr = traffic::sample(&c4);
                 if c4.enabled && std::fs::metadata(crate::at::resolve_stable(&c4, &c4.at_port)).is_ok() {
                     let st = crate::modem::status(&at4, &c4);
@@ -266,12 +269,15 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
                         tr.month_bytes,
                         &tr.dev,
                     );
+                    alert_tr.observe_and_notify(&c4, &st, tr.month_bytes);
                     if do_sms_hook {
                         crate::sms::webhook::poll_and_forward(&at4, &c4);
                     }
                 }
+                alert_tr
             })
-            .await;
+            .await?;
+            w.8 = alert_tr;
         }
 
         // —— SSH 转发巡检：不依赖 AT 句柄，内部再节流；关闭态零副作用 ——

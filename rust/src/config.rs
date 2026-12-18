@@ -152,6 +152,12 @@ pub struct Config {
     pub webhook_url: String,
     /// Webhook 附加参数（Telegram 为 chat_id；自定义/飞书可作 Bearer/签名密钥）。
     pub webhook_secret: String,
+    /// 复用 Webhook 推送 5G 掉线 / 5G→4G 回落告警。
+    pub webhook_alert_net: bool,
+    /// 复用 Webhook 推送月流量达到 80% / 100% 配额预警。
+    pub webhook_alert_quota: bool,
+    /// 复用 Webhook 推送模组 ≥80°C 高温告警。
+    pub webhook_alert_temp: bool,
 }
 
 impl Default for Config {
@@ -210,6 +216,9 @@ impl Default for Config {
             webhook_type: "custom".into(),
             webhook_url: String::new(),
             webhook_secret: String::new(),
+            webhook_alert_net: false,
+            webhook_alert_quota: false,
+            webhook_alert_temp: false,
         }
     }
 }
@@ -324,6 +333,9 @@ pub fn load() -> Config {
         webhook_type: opt_str("webhook_type", &d.webhook_type),
         webhook_url: opt_str_keep_empty("webhook_url", &d.webhook_url),
         webhook_secret: opt_str_keep_empty("webhook_secret", &d.webhook_secret),
+        webhook_alert_net: opt_bool("webhook_alert_net", d.webhook_alert_net),
+        webhook_alert_quota: opt_bool("webhook_alert_quota", d.webhook_alert_quota),
+        webhook_alert_temp: opt_bool("webhook_alert_temp", d.webhook_alert_temp),
     }
 }
 

@@ -79,7 +79,8 @@ return view.extend({
 		return Promise.all([
 			api.sms('list'),
 			api.sms('get_smsc'),
-			api.config()
+			api.config(),
+			api.summary().catch(function() { return {}; })
 		]);
 	},
 
@@ -88,6 +89,8 @@ return view.extend({
 		var smsRes = initial[0] || {};
 		var smscRes = initial[1] || {};
 		var cfg = (initial[2] && initial[2].ok && initial[2].config) ? initial[2].config : {};
+		var sum = initial[3] || {};
+		var activeOpName = String((sum && sum.signal && (sum.signal.operator_name || sum.signal.operator)) || '');
 
 		var state = {
 			entries: (smsRes.ok && Array.isArray(smsRes.entries)) ? smsRes.entries : [],
@@ -134,6 +137,70 @@ return view.extend({
 		]);
 		var btnPruneOld = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-sm zf-btn-danger' }, '清理旧短信');
 
+		/* ---- Carrier Quick-Query Shortcodes (CTCC / CMCC / CUCC / CBN) ---- */
+		var CARRIER_PRESETS = [
+			{ id: 'ct', name: '中国电信', match: /(电信|46003|46005|46011)/, to: '10001', cmds: [
+				{ label: '电信查流量 (108)', text: '108' },
+				{ label: '电信查话费 (102)', text: '102' }
+			] },
+			{ id: 'cm', name: '中国移动', match: /(移动|46000|46002|46004|46007|46008)/, to: '10086', cmds: [
+				{ label: '移动查流量 (CXLL)', text: 'CXLL' },
+				{ label: '移动查话费 (CXYE)', text: 'CXYE' }
+			] },
+			{ id: 'cu', name: '中国联通', match: /(联通|46001|46006|46009)/, to: '10010', cmds: [
+				{ label: '联通查流量 (CXLL)', text: 'CXLL' },
+				{ label: '联通查话费 (CXYE)', text: 'CXYE' }
+			] },
+			{ id: 'cbn', name: '中国广电', match: /(广电|46015)/, to: '10099', cmds: [
+				{ label: '广电查流量 (CXLL)', text: 'CXLL' },
+				{ label: '广电查话费 (CXYE)', text: 'CXYE' }
+			] }
+		];
+
+		function sendCarrierQuery(carrier, cmd) {
+			api.confirmModal(
+				'一键发送运营商查询短信',
+				'即将向 ' + carrier.name + ' (' + carrier.to + ') 发送「' + cmd.text + '」查询余额/剩余流量。',
+				'发送免费，通常 5~10 秒内收到运营商回复短信，页面将在 8 秒后自动刷新收件箱。',
+				'立即发送',
+				false
+			).then(function(ok) {
+				if (!ok) return;
+				setBanner('正在向 ' + carrier.to + ' 发送查询指令「' + cmd.text + '」…', '');
+				api.sms('send', { destination: carrier.to, message: cmd.text, dedup_key: carrier.to + '|' + cmd.text + '|' + Date.now() }).then(function(r) {
+					if (r && r.ok && r.outcome === 'accepted') {
+						state.composingNew = false;
+						state.selected = carrier.to;
+						delete state.archiveByNum[carrier.to];
+						setBanner('✓ 已发送至 ' + carrier.to + '，8 秒后自动刷新收取运营商回复…', 'is-ok');
+						loadArchiveFor(carrier.to);
+						refreshSms();
+						setTimeout(function() { refreshSms(); }, 8000);
+					} else {
+						setBanner('快捷指令发送失败：' + ((r && (r.message || r.error)) || '未知错误'), 'is-err');
+					}
+				});
+			});
+		}
+
+		var carrierChipEls = [];
+		CARRIER_PRESETS.forEach(function(carrier) {
+			var isCur = !!(activeOpName && carrier.match.test(activeOpName));
+			carrier.cmds.forEach(function(cmd) {
+				carrierChipEls.push(E('button', {
+					'type': 'button',
+					'class': 'zf-preset-btn' + (isCur ? ' is-carrier-cur' : ''),
+					'title': '向 ' + carrier.to + ' 发送 ' + cmd.text,
+					'click': function() { sendCarrierQuery(carrier, cmd); }
+				}, (isCur ? '★ ' : '') + cmd.label));
+			});
+		});
+
+		var carrierQuickBar = E('div', { 'class': 'zf-carrier-bar' }, [
+			E('span', { 'class': 'zf-preset-lbl' }, '运营商一键查流量/话费：'),
+			E('div', { 'class': 'zf-carrier-chips' }, carrierChipEls)
+		]);
+
 		var topBar = E('div', { 'class': 'zf-card' }, [
 			E('div', { 'class': 'zf-card-head', 'style': 'margin-bottom:10px' }, [
 				E('div', { 'class': 'zf-card-title-row' }, [
@@ -144,6 +211,7 @@ return view.extend({
 				E('div', { 'class': 'zf-actions' }, [selPruneKeep, btnPruneOld, btnRefreshSms, btnNewChat])
 			]),
 			E('div', { 'class': 'zf-bar-track', 'style': 'margin-bottom:12px' }, [storageFill]),
+			carrierQuickBar,
 			E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px' }, [
 				E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
 					E('span', { 'style': 'font-size:12px;color:var(--zf-muted);font-weight:600' }, '短信中心 (SMSC)：'),
@@ -504,8 +572,11 @@ return view.extend({
 			])
 		]);
 
-		/* ---- Webhook SMS Forwarding Card ---- */
+		/* ---- Webhook SMS Forwarding & 5G Ops Alerts Card ---- */
 		var whEnable = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_enable });
+		var whAlertNet = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_net });
+		var whAlertQuota = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_quota });
+		var whAlertTemp = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_temp });
 		var whType = E('select', { 'class': 'zf-select' }, [
 			E('option', { 'value': 'feishu' }, '飞书机器人 (Feishu Webhook)'),
 			E('option', { 'value': 'wecom' }, '企业微信机器人 (WeCom Webhook)'),
@@ -550,11 +621,14 @@ return view.extend({
 				['webhook_enable', whEnable.checked ? '1' : '0'],
 				['webhook_type', whType.value],
 				['webhook_url', whUrl.value.trim()],
-				['webhook_secret', whSecret.value.trim()]
+				['webhook_secret', whSecret.value.trim()],
+				['webhook_alert_net', whAlertNet.checked ? '1' : '0'],
+				['webhook_alert_quota', whAlertQuota.checked ? '1' : '0'],
+				['webhook_alert_temp', whAlertTemp.checked ? '1' : '0']
 			]).then(function(r) {
 				btnSaveWh.disabled = false;
 				if (r && r.ok !== false)
-					setBanner('短信 Webhook 自动转发配置已保存（守护进程每 60 秒自动巡检新短信并去重推送）', 'is-ok');
+					setBanner('Webhook 短信转发与 5G 运维告警配置已保存并热生效', 'is-ok');
 				else
 					setBanner('保存转发配置失败：' + (r && r.error || '未知错误'), 'is-err');
 			});
@@ -567,7 +641,10 @@ return view.extend({
 				['webhook_enable', whEnable.checked ? '1' : '0'],
 				['webhook_type', whType.value],
 				['webhook_url', whUrl.value.trim()],
-				['webhook_secret', whSecret.value.trim()]
+				['webhook_secret', whSecret.value.trim()],
+				['webhook_alert_net', whAlertNet.checked ? '1' : '0'],
+				['webhook_alert_quota', whAlertQuota.checked ? '1' : '0'],
+				['webhook_alert_temp', whAlertTemp.checked ? '1' : '0']
 			]).then(function(sr) {
 				if (!sr || sr.ok === false) return sr;
 				return api.webhookTest();
@@ -582,16 +659,30 @@ return view.extend({
 
 		var webhookCard = E('div', { 'class': 'zf-subcard' }, [
 			E('div', { 'class': 'zf-subcard-head' }, [
-				E('strong', {}, '新短信自动转发（Webhook 推送引擎）'),
+				E('strong', {}, 'Webhook 推送中心（新短信转发 + 5G 运维告警）'),
 				E('span', { 'class': 'zf-pill ' + (cfg.webhook_enable ? 'is-ok' : '') }, cfg.webhook_enable ? '已开启' : '未开启')
 			]),
 			E('div', { 'class': 'zf-subcard-body' }, [
 				E('div', { 'class': 'zf-toggle-row' }, [
 					E('div', {}, [
-						E('div', { 'style': 'font-weight:600' }, '启用新短信自动推送'),
-						E('div', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '守护进程每 60 秒比对 SIM 新收短信，首次启用只记录基线不补发历史短信，并自动提取验证码高亮发送')
+						E('div', { 'style': 'font-weight:600' }, '启用 Webhook 推送总开关（含新短信转发）'),
+						E('div', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '守护进程每 60 秒比对 SIM 新收短信并去重转发（自动高亮验证码）；也可勾选下方 5G 运维事件推送')
 					]),
 					api.makeToggle(whEnable)
+				]),
+				E('div', { 'class': 'zf-toggle-grid' }, [
+					E('div', { 'class': 'zf-toggle-item' }, [
+						E('span', {}, '5G 断网 / 回落 4G 告警'),
+						api.makeToggle(whAlertNet)
+					]),
+					E('div', { 'class': 'zf-toggle-item' }, [
+						E('span', {}, '月流量 80% / 100% 配额预警'),
+						api.makeToggle(whAlertQuota)
+					]),
+					E('div', { 'class': 'zf-toggle-item' }, [
+						E('span', {}, '模组 ≥80°C 高温预警'),
+						api.makeToggle(whAlertTemp)
+					])
 				]),
 				E('div', { 'class': 'zf-form-grid' }, [
 					E('div', { 'class': 'zf-field' }, [E('label', {}, '推送通道类型'), whType]),

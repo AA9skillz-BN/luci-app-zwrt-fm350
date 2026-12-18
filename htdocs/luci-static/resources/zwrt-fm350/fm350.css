@@ -933,6 +933,30 @@ html[data-density="compact"] .zf-thread-item {
 	background: transparent;
 	padding: 0;
 }
+/* v1.3.0: Carrier Quick-Query Shortcode Bar */
+.zf-carrier-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 11px;
+	margin-bottom: 11px;
+	border-radius: 10px;
+	border: 1px dashed var(--zf-border);
+	background: color-mix(in srgb, var(--zf-bg) 72%, transparent);
+}
+.zf-carrier-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.zf-preset-btn.is-carrier-cur {
+	border-color: color-mix(in srgb, var(--zf-brand) 55%, transparent);
+	background: color-mix(in srgb, var(--zf-brand) 12%, var(--zf-bg));
+	color: var(--zf-brand);
+	font-weight: 700;
+}
+
 @media (max-width: 640px) {
 	.zf-toggle-grid { grid-template-columns: 1fr; }
 }
