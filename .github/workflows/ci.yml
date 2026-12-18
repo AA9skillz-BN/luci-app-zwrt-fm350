@@ -33,7 +33,15 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --locked --target aarch64-unknown-linux-musl
+          file target/aarch64-unknown-linux-musl/release/fm350d
           ls -lh target/aarch64-unknown-linux-musl/release/fm350d
+          sha256sum target/aarch64-unknown-linux-musl/release/fm350d
+      - name: Upload aarch64 fm350d artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm350d-aarch64-musl
+          path: rust/target/aarch64-unknown-linux-musl/release/fm350d
+          retention-days: 14
 
   package-contracts:
     name: LuCI JS / Shell / Package Contracts
