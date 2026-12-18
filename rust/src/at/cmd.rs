@@ -25,7 +25,7 @@
 //! | `+CGCONTRDP` | `=<cid>` | — | 未激活时仍回上一轮残留地址 |
 //! | `+CGPADDR` | `=<cid>` | — | 地址权威来源；无 v6 时第三位给 `::1` 占位 |
 //! | `+GTCCINFO` | `?` 可用 | — | **服务小区与邻区、不同制式的字段布局各不相同**（手册 §11.1.15 共 6 种），必须按布局取索引 |
-//! | `+GTCAINFO` | `?` 可用 | — | 手册 §11.1.16 完整定义了 PCC/SCC1/SCC2 结构；本模组实机只回 OK，故暂原样透出 |
+//! | `+GTCAINFO` | `?` 可用 | — | 实机 `29.23.17` 为多行输出（`+GTCAINFO:\nPCC:...\nSCC 1:...`，含上下行带宽共 10/12 字段） |
 //! | `+EMBIND` | `?` 可用 | `=1,"<L2P>",<cid>` | 数据通道绑定，按 cid 生效；由 MD 侧 D2RM 执行，合法性随 RAT 变化 |
 
 use crate::config::Config;
@@ -115,12 +115,14 @@ pub const CREG_READ: &str = "AT+CREG?";
 pub const COPS_READ: &str = "AT+COPS?";
 /// 服务小区 / 邻区（Fibocom 扩展，手册 11.1.15）。
 pub const GTCCINFO_READ: &str = "AT+GTCCINFO?";
-/// 载波聚合。手册 §11.1.16 完整定义了回显结构：
-/// `PCC: <band>,<physical cellId>,<earfcn|narfcn>,<dl_bandwidth>,<dl_mimo>,`
-/// `<ul_mimo>,<dl_modulation>,<ul_modulation>,<rsrp>`，以及可选的
-/// `SCC1:/SCC2: <scell_state>,<ul_configured>,<band>,…`。
-/// 实机目前只回 `OK`，故 `signal.rs` 暂按原始行透出；一旦固件开始上报，
-/// 应按上述结构解析而不是继续透出行文本。
+/// 载波聚合。实机（`81600.0000.00.29.23.17`）与手册 §11.1.16 返回多行结构：
+/// ```text
+/// +GTCAINFO:
+/// PCC:<band>,<pci>,<arfcn>,<dl_bw>,<ul_bw>,<dl_mimo>,<ul_mimo>,<dl_mod>,<ul_mod>,<rsrp>
+/// SCC 1:<scell_state>,<ul_configured>,<band>,<pci>,<arfcn>,<dl_bw>,<ul_bw>,<dl_mimo>,<ul_mimo>,<dl_mod>,<ul_mod>,<rsrp>
+/// OK
+/// ```
+/// `signal::extract_ca_lines` 与 `signal::parse_ca_carriers` 同时兼容多行裸 `PCC:`/`SCC 1:` 与单行 `+GTCAINFO: PCC:` 两种形态。
 pub const GTCAINFO_READ: &str = "AT+GTCAINFO?";
 
 /// 频段候选表（**测试形式**）。手册 §11.1.14 定义它依次给出九组列表：

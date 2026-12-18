@@ -19,11 +19,15 @@ use crate::addr::is_link_local_v6;
 use crate::at::{at_cmd, AtHandle};
 use crate::config::Config;
 
-/// 结构化载波聚合条目（PCC 主载波 / SCC 辅载波，依据手册 §11.1.16）。
+/// 结构化载波聚合条目（PCC 主载波 / SCC 辅载波，依据手册 §11.1.16 与 FM350-GL 实机回显）。
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct CaCarrier {
     /// `PCC` / `SCC1` / `SCC2` ...
     pub role: String,
+    /// 辅载波激活状态（`activated` / `deactivated` / `deconfigured` / 空）
+    pub state: String,
+    /// 辅载波是否配置上行载波聚合（UL CA）
+    pub ul_ca: bool,
     pub rat: String,
     pub band: String,
     pub pci: String,
@@ -427,11 +431,27 @@ pub fn parse_neighbor_cells(resp: &str) -> Vec<NeighborCell> {
                 band_name = b.to_string();
             }
         }
-        // 邻区尾部的信号指标：NR 通常在末两位为 ss_rsrp/ss_rsrq 阶梯索引，LTE 为 rsrp/rsrq
+        // 邻区尾部的信号指标：
+        // - FM350-GL NR 邻区常见 0.1 dB 编码（如 486 -> -156 + 48.6 = -107 dBm），
+        //   且 (126, 87) 为未测到/占位哨兵值，不能误译为 -31 dBm；
+        // - 标准 1 dB 阶梯索引（1..=125）仍走 ss_rsrp_dbm。
         let rsrp_idx = cols.get(cols.len().saturating_sub(2)).and_then(|x| x.parse::<i32>().ok());
         let rsrq_idx = cols.last().and_then(|x| x.parse::<i32>().ok());
         let (rsrp, rsrq) = match rat_code {
-            "9" => (rsrp_idx.and_then(ss_rsrp_dbm), rsrq_idx.and_then(ss_rsrq_db)),
+            "9" => {
+                if rsrp_idx == Some(126) && rsrq_idx == Some(87) {
+                    (None, None)
+                } else {
+                    let r = rsrp_idx.and_then(|v| {
+                        if (127..=1260).contains(&v) {
+                            Some((-156.0 + (v as f32) / 10.0).round() as i32)
+                        } else {
+                            ss_rsrp_dbm(v)
+                        }
+                    });
+                    (r, rsrq_idx.and_then(ss_rsrq_db))
+                }
+            }
             "4" => (rsrp_idx.and_then(lte_rsrp_dbm), rsrq_idx.and_then(lte_rsrq_db)),
             _ => (None, None),
         };
@@ -450,7 +470,42 @@ pub fn parse_neighbor_cells(resp: &str) -> Vec<NeighborCell> {
     out
 }
 
-/// 解析 `AT+GTCAINFO?` 的 PCC / SCC 载波聚合行（手册 §11.1.16）。
+/// 从 `AT+GTCAINFO?` 原始响应中提取全部有效载波行。
+///
+/// 实机 FM350-GL（如 `81600.0000.00.29.23.17`）采用多行格式：
+/// ```text
+/// +GTCAINFO:
+/// PCC:5078,193,633984,500,500,1,2,1,3,-103
+/// SCC 1:2,0,5078,193,627264,500,4095,0,255,0,255,-103
+/// OK
+/// ```
+/// 同时也兼容把 `PCC:`/`SCC1:` 直接接在 `+GTCAINFO:` 同一行的固件变体。
+pub fn extract_ca_lines(resp: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in resp.lines() {
+        let l = line.trim();
+        if l.is_empty() || crate::at::parse::is_result_code(l) {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("+GTCAINFO:") {
+            let body = rest.trim();
+            if !body.is_empty() {
+                out.push(l.to_string());
+            }
+            continue;
+        }
+        let up = l.to_ascii_uppercase();
+        if (up.starts_with("PCC:") || up.starts_with("SCC")) && l.contains(':') {
+            out.push(l.to_string());
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// 解析 `AT+GTCAINFO?` 的 PCC / SCC 载波聚合行（兼容实机 10/12 列含 UL 带宽格式与旧 9/11 列格式）。
 pub fn parse_ca_carriers(lines: &[String]) -> Vec<CaCarrier> {
     let mut out = Vec::new();
     for line in lines {
@@ -459,9 +514,13 @@ pub fn parse_ca_carriers(lines: &[String]) -> Vec<CaCarrier> {
         if body.is_empty() {
             continue;
         }
-        // 支持 `PCC: <band>,<pci>,<arfcn>,<bw>,<dl_mimo>,...` 与 `SCC1: <state>,<ul>,<band>,<pci>,<arfcn>,<bw>,...`
+        // 支持 `PCC:...`、`SCC1:...` 与实机带空格的 `SCC 1:...`
         let (role, rest) = if let Some((head, tail)) = body.split_once(':') {
-            let r = head.trim().to_ascii_uppercase();
+            let r: String = head
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_uppercase();
             if r.starts_with("PCC") || r.starts_with("SCC") {
                 (r, tail.trim())
             } else {
@@ -474,16 +533,41 @@ pub fn parse_ca_carriers(lines: &[String]) -> Vec<CaCarrier> {
             .split(',')
             .map(|x| x.trim().trim_matches('"').to_string())
             .collect();
-        if cols.len() < 4 {
-            continue;
-        }
         let is_scc = role.starts_with("SCC");
         let off = if is_scc { 2 } else { 0 };
+        if cols.len() < off + 4 {
+            continue;
+        }
+        let state = if is_scc {
+            match cols.first().map(String::as_str) {
+                Some("2") => "activated".to_string(),
+                Some("1") => "deactivated".to_string(),
+                Some("0") => "deconfigured".to_string(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let ul_ca = is_scc && cols.get(1).map(String::as_str) == Some("1");
+
         let raw_band = cols.get(off).cloned().unwrap_or_default();
         let pci = cols.get(off + 1).cloned().unwrap_or_default();
         let arfcn = cols.get(off + 2).cloned().unwrap_or_default();
         let raw_bw = cols.get(off + 3).cloned().unwrap_or_default();
-        let dl_mimo = cols.get(off + 4).cloned().unwrap_or_default();
+
+        // 实机 10/12 列含 <ul_bandwidth>（off+4），dl_mimo 在 off+5、rsrp 在 off+9；
+        // 旧手册 9/11 列不含 <ul_bandwidth>，dl_mimo 在 off+4、rsrp 在 off+8。
+        let has_ul_bw = cols.len() >= off + 10;
+        let dl_mimo_idx = if has_ul_bw { off + 5 } else { off + 4 };
+        let rsrp_idx = if has_ul_bw { off + 9 } else { off + 8 };
+
+        let dl_mimo = cols
+            .get(dl_mimo_idx)
+            .and_then(|x| x.parse::<u32>().ok())
+            .filter(|v| (1..=8).contains(v))
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+
         let (rat, band_name) = if let Some(b) = band::nr_band_from_code(&raw_band) {
             ("5G NR".to_string(), b)
         } else if let Some(b) = band::lte_band_from_code(&raw_band) {
@@ -494,12 +578,19 @@ pub fn parse_ca_carriers(lines: &[String]) -> Vec<CaCarrier> {
         let rat_code = if rat.starts_with("5G") { "9" } else { "4" };
         let bandwidth = band::bandwidth_text(rat_code, &raw_bw).unwrap_or(raw_bw);
         let rsrp = cols
-            .get(off + 8)
+            .get(rsrp_idx)
             .and_then(|x| x.parse::<i32>().ok())
-            .filter(|v| (-150..=-20).contains(v));
+            .filter(|v| (-150..=-20).contains(v))
+            .or_else(|| {
+                cols.last()
+                    .and_then(|x| x.parse::<i32>().ok())
+                    .filter(|v| (-150..=-20).contains(v))
+            });
 
         out.push(CaCarrier {
             role,
+            state,
+            ul_ca,
             rat,
             band: band_name,
             pci,
@@ -722,14 +813,21 @@ pub fn signal(at: &AtHandle, cfg: &Config) -> Signal {
         s.rssi_dbm = ci(0).and_then(rxlev_dbm);
     }
 
-    // 载波聚合：保留原始行并结构化解析 PCC/SCC；未聚合或模组仅回空行时自动补入主载波 PCC
+    // 载波聚合：提取多行/单行 PCC+SCC 并结构化解码；主载波补齐 CESQ 测得的 RSRQ/SINR
     if let Ok(r) = run(at, cfg, at_cmd::GTCAINFO_READ) {
-        s.ca = crate::at::raw_lines(&r, "+GTCAINFO:", 8);
+        s.ca = extract_ca_lines(&r);
         s.ca_carriers = parse_ca_carriers(&s.ca);
+    }
+    if let Some(pcc) = s.ca_carriers.iter_mut().find(|c| c.role == "PCC") {
+        pcc.rsrp = pcc.rsrp.or(s.rsrp);
+        pcc.rsrq = pcc.rsrq.or(s.rsrq);
+        pcc.sinr = pcc.sinr.or(s.sinr);
     }
     if s.ca_carriers.is_empty() && (!s.band.is_empty() || !s.pci.is_empty()) {
         s.ca_carriers.push(CaCarrier {
             role: "PCC".to_string(),
+            state: String::new(),
+            ul_ca: false,
             rat: s.rat.clone(),
             band: s.band.clone(),
             pci: s.pci.clone(),
@@ -892,9 +990,60 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].role, "PCC");
         assert_eq!(parsed[0].band, "n78");
+        assert_eq!(parsed[0].dl_mimo, "4");
         assert_eq!(parsed[0].rsrp, Some(-84));
         assert_eq!(parsed[1].role, "SCC1");
+        assert_eq!(parsed[1].state, "activated");
         assert_eq!(parsed[1].band, "n41");
         assert_eq!(parsed[1].pci, "129");
+        assert_eq!(parsed[1].rsrp, Some(-90));
+    }
+
+    #[test]
+    fn ca_carrier_parser_decodes_live_fm350_multiline_2cc() {
+        // 实机 AP3000M / FM350-GL (81600.0000.00.29.23.17) 电信/联通 n78 200MHz 2CC 真实回显
+        let resp = "+GTCAINFO:\n\
+                    PCC:5078,193,633984,500,500,4,1,2,3,-103\n\
+                    SCC 1:2,0,5078,193,627264,500,4095,0,255,0,255,-103\n\
+                    OK\n";
+        let lines = extract_ca_lines(resp);
+        assert_eq!(lines.len(), 2, "must keep both PCC and SCC 1 lines without +GTCAINFO: prefix");
+        let parsed = parse_ca_carriers(&lines);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].role, "PCC");
+        assert_eq!(parsed[0].rat, "5G NR");
+        assert_eq!(parsed[0].band, "n78");
+        assert_eq!(parsed[0].pci, "193");
+        assert_eq!(parsed[0].arfcn, "633984");
+        assert_eq!(parsed[0].bandwidth, "100 MHz");
+        assert_eq!(parsed[0].dl_mimo, "4");
+        assert_eq!(parsed[0].rsrp, Some(-103));
+
+        assert_eq!(parsed[1].role, "SCC1");
+        assert_eq!(parsed[1].state, "activated");
+        assert!(!parsed[1].ul_ca);
+        assert_eq!(parsed[1].band, "n78");
+        assert_eq!(parsed[1].pci, "193");
+        assert_eq!(parsed[1].arfcn, "627264");
+        assert_eq!(parsed[1].bandwidth, "100 MHz");
+        assert_eq!(parsed[1].dl_mimo, ""); // 0 表示空载未调度，不伪造
+        assert_eq!(parsed[1].rsrp, Some(-103));
+    }
+
+    #[test]
+    fn nr_neighbor_parser_decodes_tenth_db_rsrp_and_ignores_sentinel() {
+        let resp = "+GTCCINFO:\n\
+                    1,9,460,1,8D03A0,8D0379130,633984,193,5078,500,6,52,52,63\n\
+                    2,9,,,FFFFFFF,00FFFFFFF,627264,193,,536,536,63\n\
+                    2,9,,,FFFFFFF,00FFFFFFF,633984,418,,126,126,87\n\
+                    OK\n";
+        let neigh = parse_neighbor_cells(resp);
+        assert_eq!(neigh.len(), 2);
+        assert_eq!(neigh[0].pci, "193");
+        assert_eq!(neigh[0].rsrp, Some(-102));
+        assert_eq!(neigh[0].rsrq, Some(-12.0));
+        assert_eq!(neigh[1].pci, "418");
+        assert_eq!(neigh[1].rsrp, None);
+        assert_eq!(neigh[1].rsrq, None);
     }
 }

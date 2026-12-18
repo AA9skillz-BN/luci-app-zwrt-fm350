@@ -349,7 +349,14 @@ return view.extend({
 
 			/* CA Carriers & Neighbors */
 			var carriers = Array.isArray(sig.ca_carriers) ? sig.ca_carriers : [];
-			caCountPill.textContent = carriers.length > 1 ? (carriers.length + ' 载波聚合') : '单载波 (PCC)';
+			var totalBwMhz = carriers.reduce(function(acc, c) {
+				var m = parseFloat(String((c && c.bandwidth) || '').replace(/[^\d.]/g, '')) || 0;
+				return acc + m;
+			}, 0);
+			caCountPill.className = 'zf-pill ' + (carriers.length > 1 ? 'is-ok' : '');
+			caCountPill.textContent = carriers.length > 1
+				? (carriers.length + ' 载波聚合' + (totalBwMhz > 0 ? (' · ' + Math.round(totalBwMhz) + ' MHz') : ''))
+				: '单载波 (PCC)';
 			caWrap.innerHTML = '';
 			if (!carriers.length) {
 				caWrap.appendChild(E('div', { 'class': 'zf-banner' }, '暂未读取到载波信息'));
@@ -360,12 +367,23 @@ return view.extend({
 					var bwPct = bwNum > 0 ? Math.max(12, Math.min(100, Math.round(bwNum))) : 0;
 					var cSinr = c.sinr != null ? Number(c.sinr) : null;
 					var sinrTagCls = cSinr == null ? '' : (cSinr >= 13 ? ' is-ok' : (cSinr < 5 ? ' is-err' : ''));
+					var stateBadge = null;
+					if (!isPcc && c.state) {
+						stateBadge = E('span', {
+							'class': 'zf-pill ' + (c.state === 'activated' ? 'is-ok' : 'is-warn')
+						}, c.state === 'activated' ? '已激活' : (c.state === 'deactivated' ? '待机' : c.state));
+					}
+					var ulBadge = (!isPcc && c.ul_ca)
+						? E('span', { 'class': 'zf-pill is-brand' }, 'UL CA')
+						: null;
 					caWrap.appendChild(E('div', { 'class': 'zf-subcard ' + (isPcc ? 'is-accent' : '') }, [
 						E('div', { 'class': 'zf-subcard-head' }, [
 							E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
 								E('span', { 'class': 'zf-pill ' + (isPcc ? 'is-brand' : 'is-ok') }, c.role || 'PCC'),
-								E('strong', {}, [c.rat, c.band, c.bandwidth].filter(Boolean).join(' · ') || '—')
-							]),
+								E('strong', {}, [c.rat, c.band, c.bandwidth].filter(Boolean).join(' · ') || '—'),
+								stateBadge,
+								ulBadge
+							].filter(Boolean)),
 							E('span', { 'class': 'zf-mono', 'style': 'font-size:12px;font-weight:700' },
 								c.rsrp != null ? (c.rsrp + ' dBm') : '—')
 						]),
@@ -381,7 +399,7 @@ return view.extend({
 								E('span', { 'class': 'zf-chip zf-mono' }, 'ARFCN: ' + (c.arfcn || '—')),
 								c.sinr != null ? E('span', { 'class': 'zf-chip zf-mono' + sinrTagCls }, 'SINR: ' + c.sinr + ' dB') : null,
 								c.rsrq != null ? E('span', { 'class': 'zf-chip zf-mono' }, 'RSRQ: ' + c.rsrq + ' dB') : null,
-								c.dl_mimo ? E('span', { 'class': 'zf-chip zf-mono' }, 'MIMO: ' + c.dl_mimo) : null
+								c.dl_mimo ? E('span', { 'class': 'zf-chip zf-mono' }, 'MIMO: ' + c.dl_mimo + ' 层') : null
 							].filter(Boolean))
 						].filter(Boolean))
 					]));
