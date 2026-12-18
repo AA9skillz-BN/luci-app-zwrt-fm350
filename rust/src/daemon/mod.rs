@@ -128,12 +128,13 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
     infof!(format_args!("守护已启动"));
     telemetry::push_event("info", "fm350d 守护已启动", "开始自动检测模组、AT 端口与数据链路");
 
-    // 首次启动一次性自动适配（AT 端口自动锁定 + 原厂 29.23.17 unbound_policy + IMSI APN + 避开 IMS CID）
+    // 首次启动一次性自动适配（AT 端口自动锁定 + 原厂 29.23.17 unbound_policy + IMSI APN + 避开 IMS CID + 持久化锁频恢复）
     {
         let at_boot = Arc::clone(&at);
         let _ = rt::blocking_scope(move || {
             let c0 = config::load();
             crate::modem::boot_provision(&at_boot, &c0);
+            crate::modem::lock::ensure_persisted_band_lock(&at_boot, &c0);
         })
         .await;
     }
@@ -231,7 +232,11 @@ pub async fn run(cfg_initial: config::Config) -> Result<(), String> {
             let (port, _at_stats) = rt::blocking_scope(move || {
                 let mut port = port;
                 port.release_on_change(&at3, &c3);
+                let prev_port = at3.current_path();
                 port.reselect_if_down(&at3, &c3);
+                if prev_port.is_none() && at3.current_path().is_some() {
+                    crate::modem::lock::ensure_persisted_band_lock(&at3, &c3);
+                }
                 let st = port.observe_exclusivity(&at3, &c3);
                 (port, st)
             })

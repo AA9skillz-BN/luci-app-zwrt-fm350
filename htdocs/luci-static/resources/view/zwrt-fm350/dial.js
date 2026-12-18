@@ -375,6 +375,10 @@ return view.extend({
 		var lockSummaryPill = E('span', {
 			'class': 'zf-pill ' + (parsedLock && parsedLock.isLocked ? 'is-warn' : 'is-ok')
 		}, parsedLock ? (parsedLock.isLocked ? ('🔒 ' + parsedLock.summary) : parsedLock.summary) : '未读取');
+		var persistLockPill = E('span', {
+			'class': 'zf-pill ' + (cfg.band_lock ? 'is-brand' : ''),
+			'title': cfg.band_lock ? ('开机/重连自动恢复：AT+GTACT=' + cfg.band_lock) : '确认锁频生效后自动持久化，重启不丢失'
+		}, cfg.band_lock ? '💾 重启自动恢复' : '未持久化');
 		var lockEcho = E('div', { 'class': 'zf-mono', 'style': 'font-size:11.5px;color:var(--zf-muted);word-break:break-all' },
 			parsedLock ? ('AT+GTACT: ' + parsedLock.raw) : (lockPairs.map(function(pair) { return pair[0] + ': ' + String(pair[1] || '').replace(/\n/g, ' '); }).join(' | ') || '—'));
 		var cmdPreviewEl = E('div', { 'class': 'zf-cmd-preview zf-mono' }, '');
@@ -566,7 +570,8 @@ return view.extend({
 			E('div', { 'class': 'zf-card-head' }, [
 				E('div', { 'class': 'zf-card-title-row' }, [
 					E('h3', { 'class': 'zf-card-title' }, '可视化 5G / 4G 安全锁频矩阵'),
-					lockSummaryPill
+					lockSummaryPill,
+					persistLockPill
 				]),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [btnResetBand, btnApplyBand])
 			]),

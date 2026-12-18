@@ -81,15 +81,49 @@ pub fn status() -> SafeLockStatus {
     }
 }
 
-/// 确认当前锁定生效，取消自动回滚。
+/// 持久化或清除 `fm350.main.band_lock`（尽力而为，不阻断主流程）。
+fn persist_band_lock(val: &str) {
+    let patch = serde_json::json!({ "band_lock": val });
+    if let Err(e) = crate::config::save(&patch) {
+        crate::warnf!(format_args!("持久化 band_lock 失败: {}", e));
+    }
+}
+
+/// 锁频/锁小区下发后后台快速触发重拨，将断网恢复时间从巡检周期压至 ~5 秒。
+fn spawn_fast_redial(at: &AtHandle, cfg: &Config) {
+    if !cfg.auto_dial {
+        return;
+    }
+    let at_bg = at.clone();
+    let cfg_bg = cfg.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let st = crate::modem::pdp(&at_bg, crate::at::queue::AtPriority::Normal, &cfg_bg);
+        if !st.active || (st.ipv4.is_empty() && st.ipv6.is_empty()) {
+            let _ = crate::daemon::redial(&at_bg, &cfg_bg);
+        }
+    });
+}
+
+/// 确认当前锁定生效，取消自动回滚并持久化锁频配置。
 pub fn confirm() -> SafeLockStatus {
     let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(p) = g.pending.take() {
+    let confirmed_band = if let Some(p) = g.pending.take() {
         let msg = format!("已确认 {} 锁定生效（{}）", p.kind, p.target);
         g.last_action = msg.clone();
         crate::daemon::telemetry::push_event("lock", "安全锁频已确认", &msg);
-    }
+        if p.kind == "band" {
+            Some(p.target)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     drop(g);
+    if let Some(target) = confirmed_band {
+        persist_band_lock(&target);
+    }
     status()
 }
 
@@ -101,6 +135,10 @@ pub fn rollback_now(at: &AtHandle, cfg: &Config) -> Result<SafeLockStatus, Strin
     };
     let kind = prev.as_ref().map(|p| p.kind.clone()).unwrap_or_else(|| "band".into());
     apply_revert(at, cfg, &kind)?;
+    if kind == "band" {
+        persist_band_lock("");
+    }
+    spawn_fast_redial(at, cfg);
     {
         let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
         g.last_action = format!("已手动回滚 {} 锁定至默认自动模式", kind);
@@ -141,12 +179,22 @@ pub fn apply_safe(
         crate::modem::lock_band(at, cfg, args)?
     };
 
-    let target = args.join(",");
+    let target = if kind == "band" {
+        crate::modem::lock::normalize_gtact_args(args).join(",")
+    } else {
+        args.join(",")
+    };
     // 取消锁定本身不需要再挂载自动回滚
     let is_unlock = (kind == "cell" && args.first().map(|s| s.trim()) == Some("0"))
         || (kind != "cell" && args.len() == 1 && matches!(args[0].trim(), "10" | "20"));
 
+    // 切频后异步触发快速重拨，缩短恢复联网耗时
+    spawn_fast_redial(at, cfg);
+
     if rollback_secs == 0 || is_unlock {
+        if kind == "band" {
+            persist_band_lock(if is_unlock { "" } else { &target });
+        }
         let mut g = state().lock().unwrap_or_else(|p| p.into_inner());
         g.pending = None;
         g.last_action = format!("已应用 {} 设置（{}）", kind, target);
@@ -199,6 +247,10 @@ pub fn apply_safe(
                 rollback_secs, kind_bg
             ));
             let ok = apply_revert(&at_bg, &cfg_bg, &kind_bg).is_ok();
+            if ok && kind_bg == "band" {
+                persist_band_lock("");
+            }
+            spawn_fast_redial(&at_bg, &cfg_bg);
             let msg = if ok {
                 format!("超时 {}s 未确认，已自动回滚 {} 锁定至默认自动模式", rollback_secs, kind_bg)
             } else {

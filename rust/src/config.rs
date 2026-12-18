@@ -141,6 +141,9 @@ pub struct Config {
     pub quota_gb: u32,
     /// 安全锁频/锁小区自动回滚倒计时（秒，默认 60；0 = 关闭自动回滚）。
     pub safe_lock_secs: u64,
+    /// 持久化锁频参数（`AT+GTACT=` 后的逗号列表，例如 `14,6,6,5028,5041,5078,5079`）。
+    /// 仅在安全锁频确认生效后写入；守护开机与 USB 重连后自动校验并恢复，防止重启退回全频。
+    pub band_lock: String,
     /// 短信来信 Webhook 自动转发开关。
     pub webhook_enable: bool,
     /// Webhook 通道类型：custom / feishu / wecom / telegram / bark。
@@ -202,6 +205,7 @@ impl Default for Config {
             billing_day: 1,
             quota_gb: 0,
             safe_lock_secs: 60,
+            band_lock: String::new(),
             webhook_enable: false,
             webhook_type: "custom".into(),
             webhook_url: String::new(),
@@ -315,6 +319,7 @@ pub fn load() -> Config {
         billing_day: opt_num("billing_day", d.billing_day),
         quota_gb: opt_num("quota_gb", d.quota_gb),
         safe_lock_secs: opt_num("safe_lock_secs", d.safe_lock_secs),
+        band_lock: opt_str_keep_empty("band_lock", &d.band_lock),
         webhook_enable: opt_bool("webhook_enable", d.webhook_enable),
         webhook_type: opt_str("webhook_type", &d.webhook_type),
         webhook_url: opt_str_keep_empty("webhook_url", &d.webhook_url),
@@ -436,6 +441,13 @@ fn validate_value(key: &str, val: &str) -> Result<(), String> {
             if val.parse::<u64>().map(|n| n > 300).unwrap_or(true) =>
         {
             Err(format!("安全锁频回滚时长『{}』非法：应为 0-300 秒", val))
+        }
+        "band_lock"
+            if !val.is_empty()
+                && (val.len() > 128
+                    || !val.bytes().all(|b| b.is_ascii_digit() || b == b',')) =>
+        {
+            Err(format!("持久化锁频参数『{}』非法：仅允许数字与逗号", val))
         }
         "ttl_fix"
             if val

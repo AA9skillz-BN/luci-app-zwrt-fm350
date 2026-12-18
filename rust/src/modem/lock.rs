@@ -51,7 +51,7 @@ pub fn lock_band(at: &AtHandle, cfg: &Config, args: &[String]) -> AtResult<Vec<(
 ///   会被固件拒收返回 `+CME ERROR: phone failure`，需补齐为 `14,6,6,501,5078`；
 /// - 单模 LTE（`rat=2`）同理补齐 `<PreferredAct1/2>` 为 `3,3`；
 /// - 频段列表按数值升序排列。
-fn normalize_gtact_args(args: &[String]) -> Vec<String> {
+pub fn normalize_gtact_args(args: &[String]) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|s| s.trim().to_string()).collect();
     if out.len() <= 3 {
         return out;
@@ -292,6 +292,57 @@ fn offline_apply(at: &AtHandle, cfg: &Config, cmd: &str) -> AtResult<Vec<(String
 /// 查询当前锁定状态。
 pub fn lock_status(at: &AtHandle, cfg: &Config) -> Vec<(String, String)> {
     run_list(at, cfg, &[at_cmd::GTACT_READ, at_cmd::EMMCHLCK_READ])
+}
+
+/// 解析 `AT+GTACT?` 回显中的逗号参数部分。
+pub fn parse_gtact_current(resp: &str) -> Option<Vec<String>> {
+    for line in resp.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("+GTACT:") {
+            let parts: Vec<String> = rest.split(',').map(|s| s.trim().to_string()).collect();
+            if !parts.is_empty() && !parts[0].is_empty() {
+                return Some(parts);
+            }
+        }
+    }
+    None
+}
+
+/// 开机/重连后核对持久化锁频：若模组因重启退回全频，自动重下发 `cfg.band_lock`。
+pub fn ensure_persisted_band_lock(at: &AtHandle, cfg: &Config) -> bool {
+    let raw = cfg.band_lock.trim();
+    if !cfg.enabled || raw.is_empty() {
+        return false;
+    }
+    let want_raw: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).collect();
+    if validate_gtact(&want_raw).is_err() {
+        crate::warnf!(format_args!("忽略非法的持久化 band_lock 配置: {}", raw));
+        return false;
+    }
+    let want = normalize_gtact_args(&want_raw);
+    if let Ok(resp) = run(at, cfg, at_cmd::GTACT_READ) {
+        if let Some(cur) = parse_gtact_current(&resp) {
+            if normalize_gtact_args(&cur) == want {
+                return false;
+            }
+        }
+    }
+    match lock_band(at, cfg, &want) {
+        Ok(_) => {
+            let target = want.join(",");
+            crate::infof!(format_args!("已自动恢复持久化锁频: AT+GTACT={}", target));
+            crate::daemon::telemetry::push_event(
+                "lock",
+                "已自动恢复持久化锁频",
+                &format!("开机/重连检测到锁频已重置，已自动重锁 AT+GTACT={}", target),
+            );
+            true
+        }
+        Err(e) => {
+            crate::warnf!(format_args!("自动恢复持久化锁频失败: {}", e));
+            false
+        }
+    }
 }
 
 /// 邻区 / 服务小区信息。
@@ -568,5 +619,12 @@ mod tests {
         assert!(at_resp_is_error("+CMS ERROR: 500"));
         assert!(at_resp_is_error("ERROR"));
         assert!(!at_resp_is_error("+CIREPI: 0,0\nOK"));
+    }
+
+    #[test]
+    fn parse_gtact_current_extracts_tokens() {
+        let parsed = parse_gtact_current("+GTACT: 14,6,6,5028,5041,5078,5079\r\nOK\r\n").unwrap();
+        assert_eq!(parsed, vec!["14", "6", "6", "5028", "5041", "5078", "5079"]);
+        assert!(parse_gtact_current("OK").is_none());
     }
 }
