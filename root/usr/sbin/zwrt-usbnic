@@ -1,0 +1,177 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# zwrt-usbnic — Zero-resident USB smartphone tethering plug-and-play manager.
+# Handles rndis_host / cdc_ether / ipheth / cdc_ncm USB network adapters while
+# strictly excluding Fibocom/MediaTek FM350-GL modem interfaces (VID 0e8d / 2cb7).
+
+set -u
+
+SYSROOT="${ZWRT_FM350_SYSROOT:-}"
+STATE_FILE="${SYSROOT}/tmp/zwrt-usbnic.state"
+IFACE_NAME="zwrt_usbwan"
+
+uci_get_mw() {
+	if [ -n "$SYSROOT" ] && [ -f "${SYSROOT}/etc/config/fm350" ]; then
+		awk -v key="$1" '
+			$1 == "config" && $2 == "multiwan" { in_sec = 1; next }
+			$1 == "config" { in_sec = 0 }
+			in_sec && $1 == "option" && $2 == key {
+				v = $3; gsub(/^'\''|'\''$/, "", v); print v; exit
+			}
+		' "${SYSROOT}/etc/config/fm350"
+	else
+		uci -q get "fm350.multiwan.$1" 2>/dev/null || true
+	fi
+}
+
+is_usb_tether_dev() {
+	local dev="$1"
+	[ -n "$dev" ] || return 1
+	local sysdev="${SYSROOT}/sys/class/net/${dev}/device"
+	[ -e "$sysdev" ] || return 1
+
+	# Check kernel driver
+	local drv=""
+	if [ -L "${sysdev}/driver" ]; then
+		drv=$(basename "$(readlink "${sysdev}/driver" 2>/dev/null)" 2>/dev/null || true)
+	elif [ -f "${sysdev}/driver_name" ]; then
+		drv=$(cat "${sysdev}/driver_name" 2>/dev/null | tr -d '\r\n')
+	fi
+	case "$drv" in
+		rndis_host|cdc_ether|ipheth|cdc_ncm|cdc_subset) ;;
+		*) return 1 ;;
+	esac
+
+	# Never hijack FM350-GL 5G modem (MediaTek 0e8d or Fibocom 2cb7)
+	local vid=""
+	for p in "${sysdev}/../idVendor" "${sysdev}/../../idVendor" "${sysdev}/idVendor"; do
+		if [ -r "$p" ]; then
+			vid=$(cat "$p" 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z')
+			break
+		fi
+	done
+	case "$vid" in
+		0e8d|2cb7) return 1 ;;
+	esac
+	return 0
+}
+
+attach_dev() {
+	local dev="$1"
+	local enabled metric
+	enabled=$(uci_get_mw usbnic_enable)
+	[ "$enabled" = "0" ] && return 0
+	is_usb_tether_dev "$dev" || return 0
+	metric=$(uci_get_mw usbnic_metric)
+	[ -n "$metric" ] || metric="40"
+
+	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+	printf '%s\n' "$dev" > "$STATE_FILE"
+
+	if [ -z "$SYSROOT" ]; then
+		uci -q set "network.${IFACE_NAME}=interface"
+		uci -q set "network.${IFACE_NAME}.proto=dhcp"
+		uci -q set "network.${IFACE_NAME}.device=${dev}"
+		uci -q set "network.${IFACE_NAME}.metric=${metric}"
+		uci -q set "network.${IFACE_NAME}.peerdns=0"
+		uci -q commit network
+
+		# Attach to wan firewall zone if not already present
+		local zidx=0 zname nets
+		while zname=$(uci -q get "firewall.@zone[${zidx}].name"); do
+			if [ "$zname" = "wan" ]; then
+				nets=$(uci -q get "firewall.@zone[${zidx}].network" 2>/dev/null || true)
+				case " $nets " in
+					*" ${IFACE_NAME} "*) ;;
+					*)
+						uci -q add_list "firewall.@zone[${zidx}].network=${IFACE_NAME}"
+						uci -q commit firewall
+						/etc/init.d/firewall reload >/dev/null 2>&1 &
+						;;
+				esac
+				break
+			fi
+			zidx=$((zidx + 1))
+		done
+
+		/etc/init.d/network reload >/dev/null 2>&1 || true
+		ifup "$IFACE_NAME" >/dev/null 2>&1 &
+	fi
+}
+
+detach_dev() {
+	local dev="${1:-}"
+	local cur=""
+	[ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
+	if [ -n "$dev" ] && [ -n "$cur" ] && [ "$dev" != "$cur" ]; then
+		return 0
+	fi
+	rm -f "$STATE_FILE"
+	if [ -z "$SYSROOT" ]; then
+		ifdown "$IFACE_NAME" >/dev/null 2>&1 || true
+		if uci -q get "network.${IFACE_NAME}" >/dev/null 2>&1; then
+			uci -q delete "network.${IFACE_NAME}"
+			uci -q commit network
+			/etc/init.d/network reload >/dev/null 2>&1 || true
+		fi
+		local zidx=0 zname
+		while zname=$(uci -q get "firewall.@zone[${zidx}].name"); do
+			if [ "$zname" = "wan" ]; then
+				uci -q del_list "firewall.@zone[${zidx}].network=${IFACE_NAME}" 2>/dev/null || true
+				uci -q commit firewall
+				/etc/init.d/firewall reload >/dev/null 2>&1 &
+				break
+			fi
+			zidx=$((zidx + 1))
+		done
+	fi
+}
+
+scan_all() {
+	local enabled
+	enabled=$(uci_get_mw usbnic_enable)
+	if [ "$enabled" = "0" ]; then
+		detach_dev ""
+		return 0
+	fi
+	local net_dir="${SYSROOT}/sys/class/net"
+	[ -d "$net_dir" ] || return 0
+	local d dev
+	for d in "$net_dir"/*; do
+		[ -e "$d" ] || continue
+		dev=$(basename "$d")
+		if is_usb_tether_dev "$dev"; then
+			attach_dev "$dev"
+			return 0
+		fi
+	done
+	detach_dev ""
+}
+
+cmd="${1:-sync}"
+case "$cmd" in
+	add)
+		attach_dev "${2:-}"
+		;;
+	remove)
+		detach_dev "${2:-}"
+		;;
+	boot)
+		detach_dev ""
+		scan_all
+		;;
+	sync)
+		scan_all
+		;;
+	status)
+		cur=""
+		[ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
+		en=$(uci_get_mw usbnic_enable)
+		[ "$en" = "0" ] && en_j="false" || en_j="true"
+		printf '{"ok":true,"enabled":%s,"iface":"%s","active_dev":"%s"}\n' "$en_j" "$IFACE_NAME" "$cur"
+		;;
+	*)
+		echo "Usage: $0 {add <dev>|remove <dev>|boot|sync|status}" >&2
+		exit 2
+		;;
+esac

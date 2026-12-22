@@ -43,7 +43,8 @@ return view.extend({
 			api.lockSafeStatus(),
 			api.traffic(),
 			api.status(false),
-			api.net()
+			api.net(),
+			api.multiwanStatus()
 		]);
 	},
 
@@ -56,6 +57,7 @@ return view.extend({
 		var tr = (loaded[3] && loaded[3].traffic) || {};
 		var curStatus = (loaded[4] && loaded[4].status) || {};
 		var curNet = (loaded[5] && loaded[5].net) || {};
+		var mwData = loaded[6] || {};
 		var curSig = curStatus.signal || {};
 		var curPdp = curStatus.pdp || {};
 
@@ -621,6 +623,72 @@ return view.extend({
 			])
 		]);
 
+		/* ---- Card 4: Multi-Egress Failover & USB Smartphone Tethering ---- */
+		var mwCfg = mwData.config || { usbnic_enable: true, failover_enable: false, primary_order: 'wan,fm350,zwrt_usbwan', probe_host: '223.5.5.5', probe_host2: '119.29.29.29' };
+		var usbInfo = mwData.usbnic || {};
+		var foObj = null;
+		try {
+			if (mwData.failover_raw) foObj = JSON.parse(mwData.failover_raw);
+		} catch (e) {}
+
+		var chkUsbNic = E('input', { 'type': 'checkbox', 'checked': mwCfg.usbnic_enable !== false ? 'checked' : null });
+		var chkFailover = E('input', { 'type': 'checkbox', 'checked': mwCfg.failover_enable ? 'checked' : null });
+		var selOrder = E('select', { 'class': 'zf-select' }, [
+			['wan,fm350,zwrt_usbwan', '有线 WAN 优先 → 5G 备援 → USB 手机应急'],
+			['fm350,wan,zwrt_usbwan', '5G 模组优先 → 有线 WAN 备援 → USB 手机应急'],
+			['zwrt_usbwan,fm350,wan', 'USB 手机优先 → 5G 备援 → 有线 WAN']
+		].map(function(p) {
+			return E('option', { 'value': p[0], 'selected': p[0] === mwCfg.primary_order ? 'selected' : null }, p[1]);
+		}));
+		var inpProbe1 = E('input', { 'class': 'zf-input zf-mono', 'type': 'text', 'value': mwCfg.probe_host || '223.5.5.5', 'placeholder': '223.5.5.5' });
+		var inpProbe2 = E('input', { 'class': 'zf-input zf-mono', 'type': 'text', 'value': mwCfg.probe_host2 || '119.29.29.29', 'placeholder': '119.29.29.29' });
+		var btnSaveMw = E('button', {
+			'type': 'button',
+			'class': 'zf-btn zf-btn-primary',
+			'click': function() {
+				btnSaveMw.disabled = true;
+				api.multiwanSet({
+					usbnic_enable: chkUsbNic.checked,
+					failover_enable: chkFailover.checked,
+					primary_order: selOrder.value,
+					probe_host: inpProbe1.value.trim() || '223.5.5.5',
+					probe_host2: inpProbe2.value.trim() || '119.29.29.29'
+				}).then(function(r) {
+					btnSaveMw.disabled = false;
+					if (r && r.ok) showNotice('✓ 多出口主备与 USB 共享策略已保存并生效。', 'ok');
+					else showNotice('保存失败：' + ((r && r.error) || '请检查参数'), 'err');
+				});
+			}
+		}, '保存多出口策略');
+
+		var mwStatusPills = [
+			E('span', { 'class': 'zf-pill ' + (usbInfo.active_dev ? 'is-ok' : '') },
+				usbInfo.active_dev ? ('📱 USB 共享已接入 (' + usbInfo.active_dev + ')') : '📱 未接入 USB 手机共享')
+		];
+		if (foObj && foObj.active_egress) {
+			mwStatusPills.push(E('span', { 'class': 'zf-pill is-brand' }, '当前主出口：' + foObj.active_egress));
+		}
+
+		var multiwanCard = E('div', { 'class': 'zf-card' }, [
+			E('div', { 'class': 'zf-card-head' }, [
+				E('div', { 'class': 'zf-card-title-row' }, [
+					E('h3', { 'class': 'zf-card-title' }, '多出口自动主备 & USB 手机共享'),
+					E('span', { 'class': 'zf-pill is-ok' }, '零常驻进程')
+				]),
+				btnSaveMw
+			]),
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px' }, mwStatusPills),
+			E('div', { 'class': 'zf-form-grid' }, [
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '出口优先级顺序'), selOrder]),
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '主连通性探测 IP'), inpProbe1]),
+				E('div', { 'class': 'zf-field' }, [E('label', {}, '备用探测 IP'), inpProbe2])
+			]),
+			E('div', { 'class': 'zf-toggle-grid', 'style': 'margin-top:10px' }, [
+				E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, 'USB 手机共享即插即用（热插拔自动建口与清理）'), api.makeToggle(chkUsbNic)]),
+				E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '启用多出口自动主备切换（WAN ↔ 5G ↔ USB）'), api.makeToggle(chkFailover)])
+			])
+		]);
+
 		renderSafeBanner(safeSt);
 		poll.add(function() {
 			if (safeSt && safeSt.pending) {
@@ -634,6 +702,7 @@ return view.extend({
 			notice,
 			safeBanner,
 			dialCard,
+			multiwanCard,
 			bandCard,
 			lowerGrid
 		]);

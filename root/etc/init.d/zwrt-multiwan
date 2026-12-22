@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-only
+# Trigger-only procd service for ZWRT USB tethering + multi-WAN failover (zero resident daemon).
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	[ -x /usr/sbin/zwrt-usbnic ] && /usr/sbin/zwrt-usbnic boot >/dev/null 2>&1 &
+	[ -x /usr/sbin/zwrt-wan-failover ] && {
+		/usr/sbin/zwrt-wan-failover sync-cron >/dev/null 2>&1 || true
+		/usr/sbin/zwrt-wan-failover tick >/dev/null 2>&1 &
+	}
+}
+
+service_triggers() {
+	procd_add_reload_trigger "fm350"
+	procd_add_reload_trigger "network"
+}
+
+reload_service() {
+	[ -x /usr/sbin/zwrt-usbnic ] && /usr/sbin/zwrt-usbnic sync >/dev/null 2>&1 &
+	[ -x /usr/sbin/zwrt-wan-failover ] && {
+		/usr/sbin/zwrt-wan-failover sync-cron >/dev/null 2>&1 || true
+		/usr/sbin/zwrt-wan-failover tick >/dev/null 2>&1 &
+	}
+}

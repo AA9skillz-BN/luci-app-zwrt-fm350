@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Hotplug hook for USB smartphone tethering plug-and-play.
+
+[ -x /usr/sbin/zwrt-usbnic ] || exit 0
+case "${ACTION:-}" in
+	add|remove)
+		[ -n "${INTERFACE:-}" ] && /usr/sbin/zwrt-usbnic "$ACTION" "$INTERFACE" >/dev/null 2>&1 &
+		;;
+esac

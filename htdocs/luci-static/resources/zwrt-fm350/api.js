@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 
-var ZWRT_FM350_VER = '1.3.1';
+var ZWRT_FM350_VER = '1.4.0';
 
 var rpcPing = rpc.declare({ object: 'luci.fm350', method: 'ping', expect: {} });
 var rpcStatus = rpc.declare({ object: 'luci.fm350', method: 'status', params: ['fresh'], expect: {} });
@@ -39,6 +39,8 @@ var rpcImeiBackup = rpc.declare({ object: 'luci.fm350', method: 'imei_backup', e
 var rpcSshFwd = rpc.declare({ object: 'luci.fm350', method: 'sshfwd', expect: {} });
 var rpcModExec = rpc.declare({ object: 'luci.fm350', method: 'modexec', params: ['channel', 'cmd'], expect: {} });
 var rpcSshBootstrap = rpc.declare({ object: 'luci.fm350', method: 'sshbootstrap', expect: {} });
+var rpcMultiwanStatus = rpc.declare({ object: 'luci.fm350', method: 'multiwan_status', expect: {} });
+var rpcMultiwanSet = rpc.declare({ object: 'luci.fm350', method: 'multiwan_set', params: ['usbnic_enable', 'failover_enable', 'primary_order', 'probe_host', 'probe_host2'], expect: {} });
 
 var rpcSmsAction = rpc.declare({
 	object: 'luci.fm350.sms',
@@ -331,6 +333,17 @@ return baseclass.extend({
 	sshfwd: function() { return call(rpcSshFwd, [], 10000); },
 	modexec: function(ch, cmd) { return call(rpcModExec, [ch, cmd], 30000); },
 	sshbootstrap: function() { return call(rpcSshBootstrap, [], 45000); },
+	multiwanStatus: function() { return call(rpcMultiwanStatus, [], 10000); },
+	multiwanSet: function(o) {
+		var p = o || {};
+		return call(rpcMultiwanSet, [
+			p.usbnic_enable ? '1' : '0',
+			p.failover_enable ? '1' : '0',
+			String(p.primary_order || 'wan,fm350,zwrt_usbwan'),
+			String(p.probe_host || '223.5.5.5'),
+			String(p.probe_host2 || '119.29.29.29')
+		], 15000);
+	},
 
 	sms: function(action, opts) {
 		var o = opts || {};

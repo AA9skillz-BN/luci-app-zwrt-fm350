@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-fm350
-PKG_VERSION:=1.3.1
+PKG_VERSION:=1.4.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_MAINTAINER:=AA9skillz-BN
@@ -101,6 +101,9 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(CURDIR)/root/etc/init.d/$(RUST_BIN) $(1)/etc/init.d/$(RUST_BIN)
 	$(INSTALL_BIN) $(CURDIR)/root/etc/init.d/fm350-usb-compat $(1)/etc/init.d/fm350-usb-compat
+	$(INSTALL_BIN) $(CURDIR)/root/etc/init.d/zwrt-multiwan $(1)/etc/init.d/zwrt-multiwan
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
+	$(INSTALL_DATA) $(CURDIR)/root/etc/hotplug.d/net/95-zwrt-usbnic $(1)/etc/hotplug.d/net/95-zwrt-usbnic
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) $(CURDIR)/root/lib/upgrade/keep.d/luci-app-zwrt-fm350 \
 		$(1)/lib/upgrade/keep.d/luci-app-zwrt-fm350
@@ -110,9 +113,11 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_DATA) $(CURDIR)/root/usr/share/rpcd/acl.d/luci-app-zwrt-fm350.json \
 		$(1)/usr/share/rpcd/acl.d/luci-app-zwrt-fm350.json
 
-	# Rust 后端二进制
+	# Rust 后端二进制与多出口 / USB 共享脚本
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(RUST_OUT) $(1)/usr/sbin/$(RUST_BIN)
+	$(INSTALL_BIN) $(CURDIR)/root/usr/sbin/zwrt-usbnic $(1)/usr/sbin/zwrt-usbnic
+	$(INSTALL_BIN) $(CURDIR)/root/usr/sbin/zwrt-wan-failover $(1)/usr/sbin/zwrt-wan-failover
 endef
 
 define Package/$(PKG_NAME)/postinst
@@ -120,6 +125,7 @@ define Package/$(PKG_NAME)/postinst
 [ -n "$$$${IPKG_INSTROOT}" ] || {
 	/etc/init.d/fm350-usb-compat enable 2>/dev/null || true
 	/etc/init.d/fm350d enable 2>/dev/null || true
+	/etc/init.d/zwrt-multiwan enable 2>/dev/null || true
 	rm -f /tmp/luci-indexcache*
 	rm -rf /tmp/luci-modulecache/
 	/etc/init.d/rpcd reload 2>/dev/null || true
@@ -134,6 +140,7 @@ define Package/$(PKG_NAME)/prerm
 	/usr/sbin/fm350d hangup >/dev/null 2>&1 || true
 	/etc/init.d/fm350d disable 2>/dev/null || true
 	/etc/init.d/fm350-usb-compat disable 2>/dev/null || true
+	/etc/init.d/zwrt-multiwan disable 2>/dev/null || true
 	rm -f /tmp/luci-indexcache* /tmp/zwrt-fm350-temp /usr/share/nftables.d/ruleset-post/91-zwrt-fm350-ttl.nft
 	if command -v nft >/dev/null 2>&1; then
 		nft 'add table inet zwrt_fm350_ttl; delete table inet zwrt_fm350_ttl' >/dev/null 2>&1 || true

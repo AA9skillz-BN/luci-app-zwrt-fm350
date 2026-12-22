@@ -449,6 +449,72 @@ return {
 				return rpc_cached('task', params, TMO_READ, null, true);
 			}
 		},
+
+		/* ---- 多出口主备切换 & USB 手机共享即插即用（零常驻进程） ---- */
+		'multiwan_status': {
+			'call': function() {
+				let cur = uci.cursor();
+				let usbEn = cur.get('fm350', 'multiwan', 'usbnic_enable');
+				let foEn = cur.get('fm350', 'multiwan', 'failover_enable');
+				let order = cur.get('fm350', 'multiwan', 'primary_order') || 'wan,fm350,zwrt_usbwan';
+				let h1 = cur.get('fm350', 'multiwan', 'probe_host') || '223.5.5.5';
+				let h2 = cur.get('fm350', 'multiwan', 'probe_host2') || '119.29.29.29';
+				let activeDev = '';
+				let st = fs.readfile('/tmp/zwrt-usbnic.state');
+				if (st != null)
+					activeDev = trim('' + st);
+				let foRaw = fs.readfile('/tmp/zwrt-multiwan.json') || '';
+				return {
+					ok: true,
+					config: {
+						usbnic_enable: (usbEn != '0'),
+						failover_enable: (foEn == '1'),
+						primary_order: '' + order,
+						probe_host: '' + h1,
+						probe_host2: '' + h2
+					},
+					usbnic: {
+						iface: 'zwrt_usbwan',
+						active_dev: activeDev
+					},
+					failover_raw: '' + foRaw
+				};
+			}
+		},
+		'multiwan_set': {
+			'args': { 'usbnic_enable': '', 'failover_enable': '', 'primary_order': '', 'probe_host': '', 'probe_host2': '' },
+			'call': function(req) {
+				let usbEn = (s(get_arg(req, 'usbnic_enable', '1')) == '0') ? '0' : '1';
+				let foEn = (s(get_arg(req, 'failover_enable', '0')) == '1') ? '1' : '0';
+				let order = trim(s(get_arg(req, 'primary_order', 'wan,fm350,zwrt_usbwan')));
+				if (!match(order, /^[a-z0-9_,]+$/))
+					return { ok: false, error: '出口优先级列表格式不合法' };
+				let h1 = trim(s(get_arg(req, 'probe_host', '223.5.5.5')));
+				let h2 = trim(s(get_arg(req, 'probe_host2', '119.29.29.29')));
+				if (!match(h1, /^[a-zA-Z0-9.-]{3,64}$/))
+					return { ok: false, error: '主探测目标格式不合法' };
+				if (h2 != '' && !match(h2, /^[a-zA-Z0-9.-]{3,64}$/))
+					return { ok: false, error: '备探测目标格式不合法' };
+
+				let cur = uci.cursor();
+				cur.set('fm350', 'multiwan', 'multiwan');
+				cur.set('fm350', 'multiwan', 'usbnic_enable', usbEn);
+				cur.set('fm350', 'multiwan', 'failover_enable', foEn);
+				cur.set('fm350', 'multiwan', 'primary_order', order);
+				cur.set('fm350', 'multiwan', 'probe_host', h1);
+				cur.set('fm350', 'multiwan', 'probe_host2', h2);
+				cur.commit('fm350');
+
+				let p = fs.popen('(/usr/sbin/zwrt-usbnic sync; /usr/sbin/zwrt-wan-failover sync-cron; /usr/sbin/zwrt-wan-failover tick) >/dev/null 2>&1 &', 'r');
+				if (p) p.close();
+				return {
+					ok: true,
+					usbnic_enable: (usbEn == '1'),
+					failover_enable: (foEn == '1'),
+					primary_order: order
+				};
+			}
+		},
 		'task_cancel': {
 			'args': { 'id': '' },
 			'call': function(req) {

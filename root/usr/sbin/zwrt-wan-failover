@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# zwrt-wan-failover — Zero-resident multi-egress (WAN / 5G FM350 / USB phone) metric failover.
+# Runs via procd trigger + 1-minute cron (only when failover_enable=1).
+
+set -u
+
+SYSROOT="${ZWRT_FM350_SYSROOT:-}"
+STATE_JSON="${SYSROOT}/tmp/zwrt-multiwan.json"
+CRON_FILE="${SYSROOT}/etc/crontabs/root"
+CRON_TAG="# zwrt-wan-failover"
+CRON_LINE="* * * * * /usr/sbin/zwrt-wan-failover tick >/dev/null 2>&1 ${CRON_TAG}"
+
+uci_get_mw() {
+	if [ -n "$SYSROOT" ] && [ -f "${SYSROOT}/etc/config/fm350" ]; then
+		awk -v key="$1" '
+			$1 == "config" && $2 == "multiwan" { in_sec = 1; next }
+			$1 == "config" { in_sec = 0 }
+			in_sec && $1 == "option" && $2 == key {
+				v = $3; gsub(/^'\''|'\''$/, "", v); print v; exit
+			}
+		' "${SYSROOT}/etc/config/fm350"
+	else
+		uci -q get "fm350.multiwan.$1" 2>/dev/null || true
+	fi
+}
+
+probe_egress() {
+	local dev="$1" h1="$2" h2="$3"
+	if [ -n "$SYSROOT" ]; then
+		local mock="${SYSROOT}/tmp/zwrt-mw-probe-${dev}"
+		[ -r "$mock" ] && [ "$(cat "$mock" 2>/dev/null | tr -d '\r\n')" = "1" ] && return 0
+		return 1
+	fi
+	ping -I "$dev" -c 1 -W 2 "$h1" >/dev/null 2>&1 && return 0
+	[ -n "$h2" ] && ping -I "$dev" -c 1 -W 2 "$h2" >/dev/null 2>&1 && return 0
+	return 1
+}
+
+iface_net_info() {
+	local iface="$1"
+	if [ -n "$SYSROOT" ]; then
+		local mf="${SYSROOT}/tmp/zwrt-mw-iface-${iface}"
+		[ -r "$mf" ] && cat "$mf"
+		return 0
+	fi
+	ubus call "network.interface.${iface}" status 2>/dev/null | awk '
+		/"up":/ { if ($2 ~ /true/) up=1 }
+		/"l3_device":/ { gsub(/[",]/, "", $2); dev=$2 }
+		/"nexthop":/ { if (!gw) { gsub(/[",]/, "", $2); if ($2 != "0.0.0.0") gw=$2 } }
+		END { if (up && dev != "") printf "%s\t%s\n", dev, gw }
+	'
+}
+
+sync_cron() {
+	local enabled
+	enabled=$(uci_get_mw failover_enable)
+	mkdir -p "$(dirname "$CRON_FILE")" 2>/dev/null || true
+	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
+	local tmp="${CRON_FILE}.zwrtmw.$$"
+	grep -v "$CRON_TAG" "$CRON_FILE" > "$tmp" 2>/dev/null || : > "$tmp"
+	if [ "$enabled" = "1" ]; then
+		printf '%s\n' "$CRON_LINE" >> "$tmp"
+	fi
+	mv -f "$tmp" "$CRON_FILE"
+	if [ -z "$SYSROOT" ] && [ -x /etc/init.d/cron ]; then
+		/etc/init.d/cron reload >/dev/null 2>&1 || true
+	fi
+}
+
+do_tick() {
+	local enabled order h1 h2
+	enabled=$(uci_get_mw failover_enable)
+	order=$(uci_get_mw primary_order); [ -n "$order" ] || order="wan,fm350,zwrt_usbwan"
+	h1=$(uci_get_mw probe_host); [ -n "$h1" ] || h1="223.5.5.5"
+	h2=$(uci_get_mw probe_host2); [ -n "$h2" ] || h2="119.29.29.29"
+
+	local active="" items="" first_item=1
+	local idx=0
+	local old_ifs="$IFS"
+	IFS=','
+	for iface in $order; do
+		IFS="$old_ifs"
+		[ -n "$iface" ] || continue
+		idx=$((idx + 1))
+		local info dev="" gw="" up=0 healthy=0
+		info=$(iface_net_info "$iface")
+		if [ -n "$info" ]; then
+			dev=$(printf '%s' "$info" | awk '{print $1}')
+			gw=$(printf '%s' "$info" | awk '{print $2}')
+			[ -n "$dev" ] && up=1
+		fi
+		if [ "$up" = "1" ] && probe_egress "$dev" "$h1" "$h2"; then
+			healthy=1
+		fi
+		local metric=$((10 + idx * 10))
+		if [ "$healthy" = "1" ] && [ -z "$active" ]; then
+			active="$iface"
+			metric=10
+		fi
+		if [ "$enabled" = "1" ] && [ "$up" = "1" ] && [ -n "$gw" ] && [ -z "$SYSROOT" ]; then
+			ip route replace default via "$gw" dev "$dev" metric "$metric" >/dev/null 2>&1 || true
+		fi
+		local sep=","
+		[ "$first_item" = "1" ] && sep="" && first_item=0
+		items="${items}${sep}{\"iface\":\"${iface}\",\"dev\":\"${dev}\",\"up\":$([ "$up" = "1" ] && echo true || echo false),\"healthy\":$([ "$healthy" = "1" ] && echo true || echo false),\"metric\":${metric}}"
+		IFS=','
+	done
+	IFS="$old_ifs"
+
+	mkdir -p "$(dirname "$STATE_JSON")" 2>/dev/null || true
+	local ts
+	ts=$(date +%s 2>/dev/null || echo 0)
+	printf '{"ok":true,"enabled":%s,"active_egress":"%s","order":"%s","ts":%s,"egresses":[%s]}\n' \
+		"$([ "$enabled" = "1" ] && echo true || echo false)" "$active" "$order" "$ts" "$items" > "$STATE_JSON"
+}
+
+cmd="${1:-tick}"
+case "$cmd" in
+	tick|apply)
+		do_tick
+		;;
+	sync-cron)
+		sync_cron
+		;;
+	status)
+		[ -r "$STATE_JSON" ] || do_tick
+		cat "$STATE_JSON"
+		;;
+	*)
+		echo "Usage: $0 {tick|apply|sync-cron|status}" >&2
+		exit 2
+		;;
+esac

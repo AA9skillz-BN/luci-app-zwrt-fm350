@@ -21,6 +21,10 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("+curl", mk)
         self.assertIn("/etc/config/fm350", mk)
         self.assertIn("fm350-usb-compat", mk)
+        self.assertIn("zwrt-usbnic", mk)
+        self.assertIn("zwrt-wan-failover", mk)
+        self.assertIn("zwrt-multiwan", mk)
+        self.assertIn("95-zwrt-usbnic", mk)
 
     def test_json_manifests_valid_and_complete(self):
         menu = json.loads((ROOT / "root/usr/share/luci/menu.d/luci-app-zwrt-fm350.json").read_text(encoding="utf-8"))
@@ -53,6 +57,7 @@ class PackageContractTests(unittest.TestCase):
             "traffic", "traffic_reset", "lock_safe", "lock_safe_status", "lock_confirm",
             "lock_rollback", "webhook_test", "diag", "imei_read", "imei_write",
             "imei_backup", "sshfwd", "modexec", "sshbootstrap", "set", "at", "dial", "hangup",
+            "multiwan_status", "multiwan_set",
         ]:
             self.assertIn(method, all_allowed, f"Method {method} missing from ACL")
 
@@ -84,7 +89,11 @@ class PackageContractTests(unittest.TestCase):
         scripts = [
             ROOT / "root/etc/init.d/fm350d",
             ROOT / "root/etc/init.d/fm350-usb-compat",
+            ROOT / "root/etc/init.d/zwrt-multiwan",
             ROOT / "root/etc/uci-defaults/99-fm350-network",
+            ROOT / "root/etc/hotplug.d/net/95-zwrt-usbnic",
+            ROOT / "root/usr/sbin/zwrt-usbnic",
+            ROOT / "root/usr/sbin/zwrt-wan-failover",
         ]
         for sc in scripts:
             self.assertTrue(sc.is_file(), f"Missing script: {sc}")
@@ -179,6 +188,53 @@ class PackageContractTests(unittest.TestCase):
         self.assertTrue((ROOT / "LICENSE").is_file())
         self.assertTrue((ROOT / "rust/Cargo.toml").is_file())
         self.assertTrue((ROOT / "rust/Cargo.lock").is_file())
+
+    def test_usbnic_excludes_fm350_and_multiwan_failover_selects_healthy_egress(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            (sr / "etc/config").mkdir(parents=True)
+            (sr / "etc/config/fm350").write_text(
+                "config multiwan 'multiwan'\n"
+                "\toption usbnic_enable '1'\n"
+                "\toption failover_enable '1'\n"
+                "\toption primary_order 'wan,fm350,zwrt_usbwan'\n"
+                "\toption probe_host '223.5.5.5'\n"
+                "\toption probe_host2 '119.29.29.29'\n",
+                encoding="utf-8",
+            )
+            # 1) FM350-GL RNDIS (VID 0e8d) must be ignored by zwrt-usbnic
+            fm_dev = sr / "sys/class/net/eth2/device"
+            fm_dev.mkdir(parents=True)
+            (fm_dev / "driver_name").write_text("rndis_host\n", encoding="utf-8")
+            (fm_dev / "idVendor").write_text("0e8d\n", encoding="utf-8")
+            # 2) Android phone USB tethering (VID 18d1) must be attached
+            ph_dev = sr / "sys/class/net/usb0/device"
+            ph_dev.mkdir(parents=True)
+            (ph_dev / "driver_name").write_text("rndis_host\n", encoding="utf-8")
+            (ph_dev / "idVendor").write_text("18d1\n", encoding="utf-8")
+
+            env = dict(os.environ, ZWRT_FM350_SYSROOT=str(sr))
+            usb_sc = str(ROOT / "root/usr/sbin/zwrt-usbnic")
+            subprocess.run(["sh", usb_sc, "add", "eth2"], env=env, check=True)
+            self.assertFalse((sr / "tmp/zwrt-usbnic.state").exists(), "FM350 VID 0e8d must not be hijacked")
+            subprocess.run(["sh", usb_sc, "add", "usb0"], env=env, check=True)
+            self.assertEqual((sr / "tmp/zwrt-usbnic.state").read_text(encoding="utf-8").strip(), "usb0")
+            subprocess.run(["sh", usb_sc, "remove", "usb0"], env=env, check=True)
+            self.assertFalse((sr / "tmp/zwrt-usbnic.state").exists())
+
+            # 3) Multi-WAN failover: wan unhealthy (0), fm350 healthy (1) -> active_egress == fm350
+            (sr / "tmp/zwrt-mw-iface-wan").write_text("eth1\t192.168.1.1\n", encoding="utf-8")
+            (sr / "tmp/zwrt-mw-iface-fm350").write_text("eth2\t10.0.0.1\n", encoding="utf-8")
+            (sr / "tmp/zwrt-mw-probe-eth1").write_text("0\n", encoding="utf-8")
+            (sr / "tmp/zwrt-mw-probe-eth2").write_text("1\n", encoding="utf-8")
+            mw_sc = str(ROOT / "root/usr/sbin/zwrt-wan-failover")
+            subprocess.run(["sh", mw_sc, "tick"], env=env, check=True)
+            st = json.loads((sr / "tmp/zwrt-multiwan.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["active_egress"], "fm350")
+            by_if = {e["iface"]: e for e in st["egresses"]}
+            self.assertEqual(by_if["fm350"]["metric"], 10)
+            self.assertGreater(by_if["wan"]["metric"], 10)
 
 
 if __name__ == "__main__":

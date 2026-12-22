@@ -26,7 +26,8 @@
 					"events",
 					"task",
 					"task_submit",
-					"task_cancel"
+					"task_cancel",
+					"multiwan_status"
 				],
 				"luci.fm350.sms": [
 					"list",
@@ -72,7 +73,8 @@
 					"events",
 					"task",
 					"task_submit",
-					"task_cancel"
+					"task_cancel",
+					"multiwan_set"
 				],
 				"luci.fm350.sms": [
 					"send",
