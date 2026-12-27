@@ -191,7 +191,8 @@ class PackageContractTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"ucode syntax error: {proc.stderr}")
                 # Execute behavioral contracts on fm350.uc via real Linux ucode runtime
                 probe_script = (
-                    "let plugin = include('" + str(uc) + "');\n"
+                    "let fn = loadfile('" + str(uc) + "', { raw_mode: true });\n"
+                    "let plugin = fn();\n"
                     "let mw = plugin['luci.fm350'].multiwan_set.call({ args: {\n"
                     "  usbnic_enable: '1', failover_enable: '1', primary_order: 'wan,fm350',\n"
                     "  probe_host: '-f1.1.1.1', probe_host2: '119.29.29.29'\n"
