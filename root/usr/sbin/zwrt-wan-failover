@@ -21,14 +21,14 @@ should_exec_cmds() {
 
 json_esc() {
 	printf '%s' "${1:-}" | LC_ALL=C awk '
-		BEGIN { RS = "\0"; ORS = "" }
+		BEGIN { ORS = "" }
 		{
+			if (NR > 1) printf "\\n"
 			gsub(/\\/, "\\\\")
 			gsub(/"/, "\\\"")
 			gsub(/\r/, "\\r")
-			gsub(/\n/, "\\n")
 			gsub(/\t/, "\\t")
-			print
+			printf "%s", $0
 		}
 	'
 }

@@ -486,18 +486,70 @@ pub fn refresh_ipv6_iface(cfg: &Config) -> bool {
 
 const V6_RELAY_MARKER: &str = "/etc/fm350/v6_relay.applied";
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelayBackup {
+    pub ra: Option<String>,
+    pub dhcpv6: Option<String>,
+    pub ndp: Option<String>,
+}
+
+pub(crate) fn format_relay_backup(ra: &str, dhcpv6: &str, ndp: &str) -> String {
+    format!("ra={}\ndhcpv6={}\nndp={}\n", ra.trim(), dhcpv6.trim(), ndp.trim())
+}
+
+pub(crate) fn parse_relay_backup(raw: &str) -> RelayBackup {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "1" {
+        return RelayBackup {
+            ra: Some("server".to_string()),
+            dhcpv6: Some("server".to_string()),
+            ndp: None,
+        };
+    }
+    let mut b = RelayBackup::default();
+    for line in trimmed.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let val = v.trim();
+            let opt = if val.is_empty() || !val.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                None
+            } else {
+                Some(val.to_string())
+            };
+            match k.trim() {
+                "ra" => b.ra = opt,
+                "dhcpv6" => b.dhcpv6 = opt,
+                "ndp" => b.ndp = opt,
+                _ => {}
+            }
+        }
+    }
+    b
+}
+
 /// 同步可选的 IPv6 LAN 中继辅助（`v6_lan_relay`）：
-/// - 开启时：为 `dhcp.lan` 配置 `ra/dhcpv6/ndp=relay`、为 `dhcp.<iface_v6>` 设 `master=1`，并落盘标记；
-/// - 关闭时：仅当标记存在且 `dhcp.lan` 当前仍为本插件写入的 `relay` 态时安全回滚为 `server`（绝不覆盖旁路由 `disabled`）。
+/// - 开启时：首次启用前记录 `dhcp.lan.{ra,dhcpv6,ndp}` 原值到标记文件，再写为 `relay` 并设 `dhcp.<iface_v6>.master=1`；
+/// - 关闭时：仅当标记存在且 `dhcp.lan` 当前仍为本插件写入的 `relay` 态时按原值精确回滚（保护旁路由 `disabled`）。
 pub fn sync_v6_lan_relay(cfg: &Config) -> bool {
     let iface_v6 = &cfg.iface_v6;
     if iface_v6.is_empty() {
         return false;
     }
     if cfg.v6_lan_relay && v6_managed(cfg) {
+        let marker_exists = std::path::Path::new(V6_RELAY_MARKER).exists();
+        let (_, orig_ra) = real("uci -q get dhcp.lan.ra");
+        let (_, orig_dhcpv6) = real("uci -q get dhcp.lan.dhcpv6");
+        let (_, orig_ndp) = real("uci -q get dhcp.lan.ndp");
+        if !marker_exists {
+            if let Some(parent) = std::path::Path::new(V6_RELAY_MARKER).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                V6_RELAY_MARKER,
+                format_relay_backup(&orig_ra, &orig_dhcpv6, &orig_ndp),
+            );
+        }
         let mut changed = false;
-        for opt in ["ra", "dhcpv6", "ndp"] {
-            let (_, cur) = real(&format!("uci -q get dhcp.lan.{}", opt));
+        for (opt, cur) in [("ra", &orig_ra), ("dhcpv6", &orig_dhcpv6), ("ndp", &orig_ndp)] {
             if cur.trim() != "relay" {
                 let _ = uci(&format!("set dhcp.lan.{}=relay", opt));
                 changed = true;
@@ -513,28 +565,30 @@ pub fn sync_v6_lan_relay(cfg: &Config) -> bool {
             let _ = uci(&format!("set dhcp.{}.ndp=relay", iface_v6));
             changed = true;
         }
-        if let Some(parent) = std::path::Path::new(V6_RELAY_MARKER).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(V6_RELAY_MARKER, "1\n");
         if changed {
             let _ = real("uci commit dhcp && /etc/init.d/odhcpd reload >/dev/null 2>&1 || true");
         }
         return changed;
     }
     if std::path::Path::new(V6_RELAY_MARKER).exists() {
+        let backup = std::fs::read_to_string(V6_RELAY_MARKER)
+            .map(|s| parse_relay_backup(&s))
+            .unwrap_or_else(|_| parse_relay_backup("1"));
         let mut changed = false;
-        for opt in ["ra", "dhcpv6"] {
+        for (opt, prev) in [
+            ("ra", backup.ra.as_deref()),
+            ("dhcpv6", backup.dhcpv6.as_deref()),
+            ("ndp", backup.ndp.as_deref()),
+        ] {
             let (_, cur) = real(&format!("uci -q get dhcp.lan.{}", opt));
             if cur.trim() == "relay" {
-                let _ = uci(&format!("set dhcp.lan.{}=server", opt));
+                if let Some(p) = prev {
+                    let _ = uci(&format!("set dhcp.lan.{}={}", opt, p));
+                } else {
+                    let _ = real(&format!("uci -q delete dhcp.lan.{} 2>/dev/null || true", opt));
+                }
                 changed = true;
             }
-        }
-        let (_, cur_ndp) = real("uci -q get dhcp.lan.ndp");
-        if cur_ndp.trim() == "relay" {
-            let _ = real("uci -q delete dhcp.lan.ndp 2>/dev/null || true");
-            changed = true;
         }
         let (_, cur_m) = real(&format!("uci -q get dhcp.{}.master", iface_v6));
         if cur_m.trim() == "1" {
@@ -663,5 +717,20 @@ mod tests {
             cfg.iface_v6, "2001:db8:2000::8"
         );
         assert_eq!(script, "set network.fm350v6.ip6addr=2001:db8:2000::8/128");
+    }
+
+    #[test]
+    fn v6_relay_backup_preserves_bypass_router_disabled_state() {
+        let saved = format_relay_backup("disabled", "disabled", "");
+        let parsed = parse_relay_backup(&saved);
+        assert_eq!(parsed.ra.as_deref(), Some("disabled"));
+        assert_eq!(parsed.dhcpv6.as_deref(), Some("disabled"));
+        assert_eq!(parsed.ndp, None);
+
+        // Legacy marker "1" falls back to default server/server/None
+        let legacy = parse_relay_backup("1\n");
+        assert_eq!(legacy.ra.as_deref(), Some("server"));
+        assert_eq!(legacy.dhcpv6.as_deref(), Some("server"));
+        assert_eq!(legacy.ndp, None);
     }
 }

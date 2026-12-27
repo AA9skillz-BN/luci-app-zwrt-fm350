@@ -1,8 +1,8 @@
 //! 蜂窝流量账单统计（按日/按月结日持久化，防重启清零 + 实时速率估算）。
 //!
 //! 数据源为内核 sysfs `/sys/class/net/<dev>/statistics/{rx_bytes,tx_bytes}`，
-//! 零 fork、零 AT 开销。为了保护路由器闪存寿命，只在距离上次落盘超过 5 分钟
-//! 或累计新增流量达到 5 MiB 时才原子写回 `/etc/fm350-traffic.json`。
+//! 零 fork、零 AT 开销。为了保护路由器闪存寿命，只在跨日/账期翻转、距离上次落盘超过 15 分钟、
+//! 或累计新增流量达到 512 MiB 且距上次落盘 ≥60 秒时才原子写回 `/etc/fm350-traffic.json`。
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -10,9 +10,26 @@ use std::time::Instant;
 use crate::config::Config;
 
 const STATE_PATH: &str = "/etc/fm350-traffic.json";
-const FLUSH_INTERVAL_SECS: u64 = 300;
+const FLUSH_INTERVAL_SECS: u64 = 900;
+const FLUSH_MIN_INTERVAL_SECS: u64 = 60;
 const FLUSH_DELTA_BYTES: u64 = 512 * 1024 * 1024;
 const SAMPLE_DEDUP_MS: u128 = 500;
+
+pub(crate) fn should_flush(rollover: bool, dirty_bytes: u64, secs_since_flush: Option<u64>) -> bool {
+    if rollover {
+        return true;
+    }
+    if dirty_bytes == 0 {
+        return false;
+    }
+    match secs_since_flush {
+        None => true,
+        Some(elapsed) => {
+            elapsed >= FLUSH_INTERVAL_SECS
+                || (dirty_bytes >= FLUSH_DELTA_BYTES && elapsed >= FLUSH_MIN_INTERVAL_SECS)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PersistedTraffic {
@@ -206,12 +223,8 @@ pub fn sample(cfg: &Config) -> TrafficSnapshot {
         }
     }
 
-    let due_flush = rollover
-        || g.dirty_bytes >= FLUSH_DELTA_BYTES
-        || (g.dirty_bytes > 0
-            && g.last_flush_at
-                .map(|t| t.elapsed().as_secs() >= FLUSH_INTERVAL_SECS)
-                .unwrap_or(true));
+    let secs_since_flush = g.last_flush_at.map(|t| t.elapsed().as_secs());
+    let due_flush = should_flush(rollover, g.dirty_bytes, secs_since_flush);
     if due_flush {
         save_persisted(&g.persisted);
         g.dirty_bytes = 0;
@@ -281,5 +294,11 @@ mod tests {
         assert_eq!(cycle_key_for(2026, 1, 5, 10), "2025-12-d10");
         assert_eq!(cycle_key_for(2026, 1, 10, 10), "2026-01-d10");
         assert!(FLUSH_DELTA_BYTES >= 512 * 1024 * 1024, "5G traffic flush threshold must be >=512 MiB to prevent flash wear");
+        // Final-review Imp #5: delta-triggered flush must still respect minimum 60s flash-wear cooldown
+        assert!(!should_flush(false, FLUSH_DELTA_BYTES, Some(10)));
+        assert!(should_flush(false, FLUSH_DELTA_BYTES, Some(60)));
+        assert!(!should_flush(false, 1024, Some(300)));
+        assert!(should_flush(false, 1024, Some(FLUSH_INTERVAL_SECS)));
+        assert!(should_flush(true, 0, Some(5)));
     }
 }

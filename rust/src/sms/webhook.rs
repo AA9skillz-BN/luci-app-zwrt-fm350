@@ -567,6 +567,23 @@ fn sms_fp(m: &Sms) -> String {
     )
 }
 
+pub(crate) fn baseline_fps(m: &Sms) -> Vec<String> {
+    let mut out = vec![sms_fp(m)];
+    if let Some(c) = m.concat {
+        let got = m.parts.len().max(1);
+        if c.total > 1 && got < c.total as usize {
+            let flushed_text = format!("[部分分片缺失 {}/{}] {}", got, c.total, m.text);
+            out.push(crate::sms::archive::fingerprint(
+                "received",
+                &m.sender,
+                if m.timestamp.is_empty() { None } else { Some(m.timestamp.as_str()) },
+                &flushed_text,
+            ));
+        }
+    }
+    out
+}
+
 fn partial_wait_map() -> &'static Mutex<HashMap<(String, u16, u8), Instant>> {
     static S: OnceLock<Mutex<HashMap<(String, u16, u8), Instant>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
@@ -615,7 +632,9 @@ pub fn poll_and_forward(at: &AtHandle, cfg: &Config) {
 
         if first_init {
             for m in &received {
-                push_seen_fifo(&mut seen, sms_fp(m));
+                for fp in baseline_fps(m) {
+                    push_seen_fifo(&mut seen, fp);
+                }
             }
             save_seen(&seen);
         } else {
@@ -785,5 +804,10 @@ mod tests {
         let flushed = resolve_forward_text(&partial, &mut wm, t0 + std::time::Duration::from_secs(61)).unwrap();
         assert!(flushed.contains("[部分分片缺失 1/2]"));
         assert!(flushed.contains("前半段"));
+
+        // Final-review Imp #1: first_init baseline must include the flushed partial fingerprint
+        let fps = baseline_fps(&partial);
+        let flushed_fp = crate::sms::archive::fingerprint("received", &partial.sender, Some(partial.timestamp.as_str()), &flushed);
+        assert!(fps.iter().any(|x| x == &flushed_fp), "first_init baseline must suppress pre-existing incomplete multipart SMS");
     }
 }

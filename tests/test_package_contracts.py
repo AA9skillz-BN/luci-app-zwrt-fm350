@@ -468,6 +468,17 @@ exit 0
             self.assertTrue(by5["wan"]["healthy"])
             self.assertEqual(by5["wan"]["ok_streak"], 2)
 
+            # Final-review Imp #2: json_esc must not use BusyBox-broken RS="\0" and must preserve \n\n
+            mw_text = (ROOT / "root/usr/sbin/zwrt-wan-failover").read_text(encoding="utf-8")
+            self.assertNotIn('RS = "\\0"', mw_text)
+            esc_res = subprocess.run(
+                ["sh", "-c", 'eval "$(sed -n "/^json_esc()/,/^}/p" "$1")"; json_esc "a\n\nb\\"c"', "_", mw_sc],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(esc_res.stdout, 'a\\n\\nb\\"c')
+
     def test_usbnic_idempotent_attach_and_detach(self):
         import stat
         import tempfile

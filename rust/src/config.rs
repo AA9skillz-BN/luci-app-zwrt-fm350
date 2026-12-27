@@ -426,14 +426,28 @@ pub(crate) fn prepare_save_updates(
             _ => continue,
         };
         if k == "clear_password" {
-            validate_value(k, &val)?;
+            let norm = if val.eq_ignore_ascii_case("true") {
+                "1"
+            } else if val.eq_ignore_ascii_case("false") {
+                "0"
+            } else {
+                val.as_str()
+            };
+            validate_value(k, norm)?;
             if clear_pw {
                 updates.push(("password".to_string(), String::new()));
             }
             continue;
         }
         if k == "clear_webhook_secret" {
-            validate_value(k, &val)?;
+            let norm = if val.eq_ignore_ascii_case("true") {
+                "1"
+            } else if val.eq_ignore_ascii_case("false") {
+                "0"
+            } else {
+                val.as_str()
+            };
+            validate_value(k, norm)?;
             if clear_ws {
                 updates.push(("webhook_secret".to_string(), String::new()));
             }
@@ -1022,5 +1036,14 @@ mod tests {
         .unwrap();
         assert!(cleared.iter().any(|(k, v)| k == "password" && v.is_empty()));
         assert!(cleared.iter().any(|(k, v)| k == "webhook_secret" && v.is_empty()));
+
+        let cleared_str_bool = prepare_save_updates(&serde_json::json!({
+            "clear_password": "true",
+            "clear_webhook_secret": "false",
+            "webhook_secret": ""
+        }))
+        .unwrap();
+        assert!(cleared_str_bool.iter().any(|(k, v)| k == "password" && v.is_empty()));
+        assert!(!cleared_str_bool.iter().any(|(k, _)| k == "webhook_secret"));
     }
 }
