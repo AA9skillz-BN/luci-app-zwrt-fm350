@@ -484,6 +484,75 @@ pub fn refresh_ipv6_iface(cfg: &Config) -> bool {
     ok
 }
 
+const V6_RELAY_MARKER: &str = "/etc/fm350/v6_relay.applied";
+
+/// 同步可选的 IPv6 LAN 中继辅助（`v6_lan_relay`）：
+/// - 开启时：为 `dhcp.lan` 配置 `ra/dhcpv6/ndp=relay`、为 `dhcp.<iface_v6>` 设 `master=1`，并落盘标记；
+/// - 关闭时：仅当标记存在且 `dhcp.lan` 当前仍为本插件写入的 `relay` 态时安全回滚为 `server`（绝不覆盖旁路由 `disabled`）。
+pub fn sync_v6_lan_relay(cfg: &Config) -> bool {
+    let iface_v6 = &cfg.iface_v6;
+    if iface_v6.is_empty() {
+        return false;
+    }
+    if cfg.v6_lan_relay && v6_managed(cfg) {
+        let mut changed = false;
+        for opt in ["ra", "dhcpv6", "ndp"] {
+            let (_, cur) = real(&format!("uci -q get dhcp.lan.{}", opt));
+            if cur.trim() != "relay" {
+                let _ = uci(&format!("set dhcp.lan.{}=relay", opt));
+                changed = true;
+            }
+        }
+        let (_, cur_m) = real(&format!("uci -q get dhcp.{}.master", iface_v6));
+        if cur_m.trim() != "1" {
+            let _ = uci(&format!("set dhcp.{}=dhcp", iface_v6));
+            let _ = uci(&format!("set dhcp.{}.interface={}", iface_v6, iface_v6));
+            let _ = uci(&format!("set dhcp.{}.master=1", iface_v6));
+            let _ = uci(&format!("set dhcp.{}.ra=relay", iface_v6));
+            let _ = uci(&format!("set dhcp.{}.dhcpv6=relay", iface_v6));
+            let _ = uci(&format!("set dhcp.{}.ndp=relay", iface_v6));
+            changed = true;
+        }
+        if let Some(parent) = std::path::Path::new(V6_RELAY_MARKER).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(V6_RELAY_MARKER, "1\n");
+        if changed {
+            let _ = real("uci commit dhcp && /etc/init.d/odhcpd reload >/dev/null 2>&1 || true");
+        }
+        return changed;
+    }
+    if std::path::Path::new(V6_RELAY_MARKER).exists() {
+        let mut changed = false;
+        for opt in ["ra", "dhcpv6"] {
+            let (_, cur) = real(&format!("uci -q get dhcp.lan.{}", opt));
+            if cur.trim() == "relay" {
+                let _ = uci(&format!("set dhcp.lan.{}=server", opt));
+                changed = true;
+            }
+        }
+        let (_, cur_ndp) = real("uci -q get dhcp.lan.ndp");
+        if cur_ndp.trim() == "relay" {
+            let _ = real("uci -q delete dhcp.lan.ndp 2>/dev/null || true");
+            changed = true;
+        }
+        let (_, cur_m) = real(&format!("uci -q get dhcp.{}.master", iface_v6));
+        if cur_m.trim() == "1" {
+            let _ = real(&format!(
+                "uci -q delete dhcp.{}.master 2>/dev/null; uci -q delete dhcp.{}.ra 2>/dev/null; uci -q delete dhcp.{}.dhcpv6 2>/dev/null; uci -q delete dhcp.{}.ndp 2>/dev/null || true",
+                iface_v6, iface_v6, iface_v6, iface_v6
+            ));
+            changed = true;
+        }
+        let _ = std::fs::remove_file(V6_RELAY_MARKER);
+        if changed {
+            let _ = real("uci commit dhcp && /etc/init.d/odhcpd reload >/dev/null 2>&1 || true");
+        }
+        return changed;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

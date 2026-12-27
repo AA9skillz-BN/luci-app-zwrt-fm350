@@ -58,6 +58,14 @@ const ESC: u8 = 0x1B;
 /// 等待模组给出 `>` 提示符的超时。
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 长短信 UDH 拼接元数据。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ConcatInfo {
+    pub ref_id: u16,
+    pub total: u8,
+    pub seq: u8,
+}
+
 /// 一条短信（解析结果）。
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct Sms {
@@ -73,6 +81,12 @@ pub struct Sms {
     pub encoding: String,
     /// 原始 PDU。解析有误时这是复盘的唯一证据，必须保留。
     pub raw_pdu: String,
+    /// 长短信拼接元数据（普通短信为 `None`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concat: Option<ConcatInfo>,
+    /// 该逻辑短信占据的所有 SIM 存储槽序号（删除长短信时可一并清理）。
+    #[serde(default)]
+    pub parts: Vec<i64>,
 }
 
 /// 短信存储用量。
@@ -96,65 +110,61 @@ fn run(at: &AtHandle, prio: AtPriority, cfg: &Config, cmd: &str) -> AtResult<Str
     at.run(prio, cfg, move |p, _| p.command(&owned))
 }
 
-/// 列出全部短信。
+/// 列出全部短信（自动重组 UDH 长短信分片）。
 pub fn list(at: &AtHandle, cfg: &Config) -> AtResult<Vec<Sms>> {
     let _ = run(at, AtPriority::Normal, cfg, at_cmd::CMGF_PDU)?;
     let _ = run(at, AtPriority::Normal, cfg, at_cmd::CSCS_GSM)?;
     let resp = run(at, AtPriority::Normal, cfg, at_cmd::CMGL_ALL)?;
-    Ok(parse_list(&resp))
+    Ok(pdu::reassemble_messages(parse_list(&resp)))
 }
 
-/// 发送短信。
-///
-/// 编码选择由 `build_submit_pdu` 决定：能进 GSM 7-bit 表就用 7-bit，否则
-/// UCS2（中文）。**不在这里截断长度** —— 超长短信应由调用方提示，而不是
-/// 悄悄截断后发出去。
-///
-/// 形态取 FM350 手册 §8.1.16 的**标准两段式**（真 CR、等 `>`、PDU +
-/// Ctrl-Z）。MT5700 模组存在「字面 `\r` 一次性形态」的私有优化，本模组
-/// 手册没有记载该形态，不做照搬。
-///
-/// **失败路径一律先中止输入态再返回**（见模块头「为什么必须补 ESC」）：
-/// 这不是锦上添花，而是「发一条失败短信拖死整个 LuCI」的直接解药。
-pub fn send(at: &AtHandle, cfg: &Config, number: &str, text: &str) -> AtResult<String> {
+/// 发送短信（支持长短信自动 UDH 分片，返回 `(模组回执, 分片数)`）。
+pub fn send_multipart(
+    at: &AtHandle,
+    cfg: &Config,
+    number: &str,
+    text: &str,
+) -> AtResult<(String, usize)> {
     if text.is_empty() {
         return Err("短信内容不能为空".to_string());
     }
-    let (pdu, tpdu_len) = pdu::build_submit_pdu(number, text)?;
+    let pdus = pdu::build_submit_pdus(number, text)?;
+    let parts_cnt = pdus.len();
 
     let _ = run(at, AtPriority::High, cfg, at_cmd::CMGF_PDU)?;
     let _ = run(at, AtPriority::High, cfg, at_cmd::CSCS_GSM)?;
 
     let r = at.run(AtPriority::High, cfg, move |p, c| {
-        // 下发 AT+CMGS 后模组回 '>' 提示符，再写入 PDU 与 Ctrl-Z。
-        // 必须用 command_prompt：普通 command() 会等结果码，把 '>' 当成
-        // 中间输出一直等到超时，随后 wait_for 只能拿到空气。
-        let outcome = (|| -> AtResult<String> {
-            p.command_prompt(&at_cmd::cmgs(tpdu_len), ">", PROMPT_TIMEOUT)?;
-            p.write_raw(pdu.as_bytes())?;
-            p.write_raw(&[CTRL_Z])?;
-            // 配置快照经闭包第二参带入（'static 邮箱任务不能借用外部 cfg）
-            p.wait_result(Duration::from_secs(c.at_timeout.max(30)))
-        })();
-        if outcome.is_err() {
-            // 失败收尾：中止可能残留的半开输入态 + 重同步。
-            // 即使模组根本没进输入态，ESC 在命令态也是无害的。
-            let _ = p.write_raw(&[ESC]);
-            std::thread::sleep(Duration::from_millis(300));
-            // AT 重同步：能拿到应答说明端口已回到 AT 语义；拿不到把
-            // 重同步失败追加进错误信息（这通常是更深的故障，如模组重启中）。
-            if let Err(sync_err) = p.command("AT") {
-                return Err(format!(
-                    "{}；发送失败后端口重同步也失败（{}），串口可能需要看门狗恢复",
-                    outcome.unwrap_err(),
-                    sync_err
-                ));
+        let mut refs = Vec::with_capacity(pdus.len());
+        for (pdu, tpdu_len) in pdus {
+            let outcome = (|| -> AtResult<String> {
+                p.command_prompt(&at_cmd::cmgs(tpdu_len), ">", PROMPT_TIMEOUT)?;
+                p.write_raw(pdu.as_bytes())?;
+                p.write_raw(&[CTRL_Z])?;
+                p.wait_result(Duration::from_secs(c.at_timeout.max(30)))
+            })();
+            if outcome.is_err() {
+                let _ = p.write_raw(&[ESC]);
+                std::thread::sleep(Duration::from_millis(300));
+                if let Err(sync_err) = p.command("AT") {
+                    return Err(format!(
+                        "{}；发送失败后端口重同步也失败（{}），串口可能需要看门狗恢复",
+                        outcome.unwrap_err(),
+                        sync_err
+                    ));
+                }
+                return outcome;
             }
-            return outcome;
+            refs.push(outcome.unwrap().replace('\n', " "));
         }
-        outcome
+        Ok(refs.join("; "))
     });
-    r.map(|s| s.replace('\n', " "))
+    r.map(|s| (s, parts_cnt))
+}
+
+/// 发送短信（单/多分片兼容旧签名）。
+pub fn send(at: &AtHandle, cfg: &Config, number: &str, text: &str) -> AtResult<String> {
+    send_multipart(at, cfg, number, text).map(|(r, _)| r)
 }
 
 /// 删除指定序号的短信。

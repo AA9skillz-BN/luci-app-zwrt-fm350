@@ -816,17 +816,22 @@ pub fn dial(at: &AtHandle, cfg: &Config) -> AtResult<PdpState> {
         let _ = run_as(at, prio, cfg, &at_cmd::set_cfun(1));
         for _ in 0..RECOVER_REG_POLLS {
             std::thread::sleep(RECOVER_REG_POLL_INTERVAL);
-            if let Ok(r) = run_as(at, prio, cfg, at_cmd::CEREG_READ) {
-                let row = crate::at::rows(&r, "+CEREG").next().unwrap_or_default();
-                if matches!(
-                    row.get(1)
-                        .or_else(|| row.first())
-                        .and_then(|x| x.parse::<u32>().ok()),
-                    Some(1) | Some(5)
-                ) {
-                    reg_ok = true;
-                    break;
+            for (cmd, pfx) in [(at_cmd::CEREG_READ, "+CEREG"), (at_cmd::C5GREG_READ, "+C5GREG")] {
+                if let Ok(r) = run_as(at, prio, cfg, cmd) {
+                    let row = crate::at::rows(&r, pfx).next().unwrap_or_default();
+                    if matches!(
+                        row.get(1)
+                            .or_else(|| row.first())
+                            .and_then(|x| x.parse::<u32>().ok()),
+                        Some(1) | Some(5)
+                    ) {
+                        reg_ok = true;
+                        break;
+                    }
                 }
+            }
+            if reg_ok {
+                break;
             }
         }
     }

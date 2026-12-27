@@ -136,6 +136,8 @@ pub struct DataGuard {
     unbound_since: Option<Instant>,
     /// 是否已打印过「自动回落」告警，避免每轮刷日志。
     fallback_notified: bool,
+    /// 最近 1 小时内硬件重启记录（每小时上限 3 次，防无线/卡死无限重启循环）。
+    reboot_times: Vec<Instant>,
 }
 
 impl Default for DataGuard {
@@ -150,8 +152,17 @@ impl Default for DataGuard {
             last_unbound_warn: None,
             unbound_since: None,
             fallback_notified: false,
+            reboot_times: Vec::new(),
         }
     }
+}
+
+const MAX_REBOOTS_PER_HOUR: usize = 3;
+const REBOOT_CAP_COOLDOWN: Duration = Duration::from_secs(1800);
+
+pub(crate) fn can_reboot_modem(history: &mut Vec<Instant>, now: Instant) -> bool {
+    history.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+    history.len() < MAX_REBOOTS_PER_HOUR
 }
 
 impl DataGuard {
@@ -200,7 +211,7 @@ impl DataGuard {
         };
         // probe = true：先发一个包再采样，否则「冻结」形态与空闲无法区分，
         // 见 net::data_plane_stalled 对 A/B 两种形态的说明。
-        let Some(cur) = net::data_health(&dev, true) else {
+        let Some(cur) = net::data_health_for(&dev, true, &cfg.net_guard_probes) else {
             // 读不到统计（网卡刚消失）：既不能判健康也不能判 stall，跳过
             return true;
         };
@@ -322,14 +333,27 @@ impl DataGuard {
             2 => net::bounce_data_dev(cfg),
             // 第 3 级：重新拨号（重建 PDP 与接口，双栈都会短暂中断）
             3 => redial(at, cfg),
-            // 第 4 级及以上：重启模组（AT+CFUN=1,1），代价最大，放在最后
-            _ => match modem::reboot(at, cfg) {
-                Ok(_) => true,
-                Err(e) => {
-                    warnf!(format_args!("自愈重启模组失败: {}", e));
-                    false
+            // 第 4 级及以上：重启模组（AT+CFUN=1,1），每小时最多 3 次，超限冷却 30 分钟
+            _ => {
+                let now = Instant::now();
+                if !can_reboot_modem(&mut self.reboot_times, now) {
+                    warnf!(format_args!(
+                        "近 1 小时已硬件重启模组 {} 次，暂停重启并进入 30 分钟冷却",
+                        MAX_REBOOTS_PER_HOUR
+                    ));
+                    self.last_recover = Some(now + REBOOT_CAP_COOLDOWN.saturating_sub(RECOVER_COOLDOWN));
+                    self.stall_rounds = 0;
+                    return;
                 }
-            },
+                self.reboot_times.push(now);
+                match modem::reboot(at, cfg) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        warnf!(format_args!("自愈重启模组失败: {}", e));
+                        false
+                    }
+                }
+            }
         };
         infof!(format_args!(
             "第 {} 级自愈{}，等待下一轮复核",
@@ -432,7 +456,7 @@ impl NetGuard {
             return GuardAction::Continue;
         }
 
-        if net::check_connectivity4(dev) {
+        if net::check_connectivity4_with(dev, &cfg.net_guard_probes) {
             if self.v4.last_ok == Some(false) {
                 infof!(format_args!("net_guard: IPv4 公网连通性已恢复"));
             }
@@ -505,7 +529,7 @@ impl NetGuard {
             return GuardAction::Continue;
         }
 
-        if net::check_connectivity6(dev) {
+        if net::check_connectivity6_with(dev, &cfg.net_guard_probes) {
             if self.v6.last_ok == Some(false) {
                 infof!(format_args!("net_guard: IPv6 公网连通性已恢复"));
             }
@@ -544,7 +568,7 @@ impl NetGuard {
 
         // v6 独占故障**绝不重拨**：重拨会重建双栈，为修一个栈去断另一个栈
         // 是净亏。只有双栈同时异常才升级为重拨。
-        let v4_down_too = ns.ipv4.is_empty() || !net::check_connectivity4(dev);
+        let v4_down_too = ns.ipv4.is_empty() || !net::check_connectivity4_with(dev, &cfg.net_guard_probes);
         if !v4_down_too {
             // 双栈重拨失败序列被「IPv4 已恢复」打断，不应把此前失败带到
             // 之后可能发生的新一轮双栈故障。
@@ -797,5 +821,17 @@ mod tests {
         assert_eq!(fallback_from(&c), Duration::from_secs(UNBOUND_FALLBACK_MAX_SECS));
         c.unbound_fallback_secs = 600;
         assert_eq!(fallback_from(&c), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn data_guard_caps_hourly_modem_reboots_at_three() {
+        let mut hist = Vec::new();
+        let t0 = Instant::now();
+        for i in 0..3 {
+            assert!(can_reboot_modem(&mut hist, t0 + Duration::from_secs(i * 600)));
+            hist.push(t0 + Duration::from_secs(i * 600));
+        }
+        assert!(!can_reboot_modem(&mut hist, t0 + Duration::from_secs(1800)));
+        assert!(can_reboot_modem(&mut hist, t0 + Duration::from_secs(3601)));
     }
 }

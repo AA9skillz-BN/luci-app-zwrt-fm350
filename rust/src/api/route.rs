@@ -99,12 +99,15 @@ pub fn dispatch(
                                 return err(&e);
                             }
                         }
-                        ok(serde_json::json!({ "config": fresh }))
+                        if payload.get("v6_lan_relay").is_some() {
+                            let _ = crate::net::sync_v6_lan_relay(&fresh);
+                        }
+                        ok(serde_json::json!({ "config": crate::config::redacted_json(&fresh) }))
                     }
                     Err(e) => err(&e),
                 }
             } else {
-                ok(serde_json::json!({ "config": cfg }))
+                ok(serde_json::json!({ "config": crate::config::redacted_json(cfg) }))
             }
         }
 
@@ -557,6 +560,7 @@ pub fn dispatch(
                 return err("键名不合法");
             }
             let is_ttl_key = key == "ttl_fix";
+            let is_v6_relay_key = key == "v6_lan_relay";
             let mut obj = serde_json::Map::new();
             obj.insert(key, Json::String(val));
             match crate::config::save(&Json::Object(obj)) {
@@ -567,7 +571,10 @@ pub fn dispatch(
                             return err(&e);
                         }
                     }
-                    ok(serde_json::json!({ "config": fresh }))
+                    if is_v6_relay_key {
+                        let _ = crate::net::sync_v6_lan_relay(&fresh);
+                    }
+                    ok(serde_json::json!({ "config": crate::config::redacted_json(&fresh) }))
                 }
                 Err(e) => err(&e),
             }
@@ -626,14 +633,29 @@ static SMS_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn sms_entry(m: &crate::sms::Sms) -> Json {
     // CMGL status：0/1 = 收到的（未读/已读），2/3 = 存储的发出
     let direction = if m.status >= 2 { "sent" } else { "received" };
+    let parts: Vec<i64> = if m.parts.is_empty() {
+        vec![m.index]
+    } else {
+        m.parts.clone()
+    };
+    let concat_json = match m.concat {
+        Some(c) if c.total > 1 => serde_json::json!({
+            "ref_id": c.ref_id,
+            "total": c.total,
+            "received": parts.len(),
+            "complete": parts.len() >= c.total as usize,
+        }),
+        _ => Json::Null,
+    };
     serde_json::json!({
         "index": m.index,
+        "parts": parts,
         "content": m.text,
         "number": m.sender,
         "time": if m.timestamp.is_empty() { Json::Null } else { Json::String(m.timestamp.clone()) },
         "timeApprox": false,
         "direction": direction,
-        "concat": Json::Null,
+        "concat": concat_json,
         "error": Json::Null,
     })
 }
@@ -683,15 +705,22 @@ fn sms_action(at: &AtHandle, cfg: &Config, payload: &Json, q: &HashMap<String, S
             if let Some(e) = modem_absent(cfg) {
                 return err(&e);
             }
-            match crate::sms::send(at, cfg, &number, &text) {
-                Ok(r) => {
+            match crate::sms::send_multipart(at, cfg, &number, &text) {
+                Ok((r, parts_cnt)) => {
                     // 模组确认（+CMGS 回执）才归档；写盘失败不影响结论
                     crate::sms::archive::record_sent(&number, &text);
+                    let parts_arr: Vec<Json> = (1..=parts_cnt.max(1))
+                        .map(|n| serde_json::json!({ "partNumber": n, "partsCount": parts_cnt.max(1), "outcome": "accepted" }))
+                        .collect();
                     ok(serde_json::json!({
                         "outcome": "accepted",
                         "reference": r,
-                        "parts": [{ "partNumber": 1, "partsCount": 1, "outcome": "accepted" }],
-                        "message": "模组已确认提交",
+                        "parts": parts_arr,
+                        "message": if parts_cnt > 1 {
+                            format!("模组已确认提交（长短信共 {} 片）", parts_cnt)
+                        } else {
+                            "模组已确认提交".to_string()
+                        },
                     }))
                 }
                 Err(e) => {
@@ -817,22 +846,23 @@ fn sms_action(at: &AtHandle, cfg: &Config, payload: &Json, q: &HashMap<String, S
                 return err("缺少 number");
             }
             let all = payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-            // 前端回传原始字段（direction/content/time），指纹由后端统一计算
-            let fps: Vec<String> = payload
-                .get("items")
-                .and_then(|v| v.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|it| {
-                            let d = it.get("direction")?.as_str()?;
-                            let c = it.get("content")?.as_str()?;
-                            let t = it.get("time").and_then(|x| x.as_str());
-                            Some(crate::sms::archive::fingerprint(d, &number, t, c))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            // 前端回传原始字段（direction/content/time），同时计算新版 FNV-1a 与旧版归档指纹，兼容删除历史记录
+            let mut fps: Vec<String> = Vec::new();
+            if let Some(items) = payload.get("items").and_then(|v| v.as_array()) {
+                for it in items {
+                    let (Some(d), Some(c)) = (
+                        it.get("direction").and_then(|x| x.as_str()),
+                        it.get("content").and_then(|x| x.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    let t = it.get("time").and_then(|x| x.as_str());
+                    fps.push(crate::sms::archive::fingerprint(d, &number, t, c));
+                    fps.push(crate::sms::archive::fingerprint(d, &number, None, c));
+                    fps.push(crate::sms::archive::legacy_fingerprint(d, &number, t, c));
+                    fps.push(crate::sms::archive::legacy_fingerprint(d, &number, None, c));
+                }
+            }
             let n = crate::sms::archive::drop(&number, &fps, all);
             ok(serde_json::json!({ "dropped": if n == usize::MAX { -1 } else { n as i64 } }))
         }
@@ -1140,5 +1170,21 @@ mod tests {
         let cfg = Config::default();
         let j = dispatch(&at, &cfg, &Method::Post, "/api/at", &empty_q(), &Json::Null);
         assert_eq!(j["error"], Json::String("缺少 cmd".into()));
+    }
+
+    #[test]
+    fn get_config_masks_password_and_webhook_secret() {
+        let at = AtHandle::new();
+        let mut cfg = Config::default();
+        cfg.password = "super_secret_pw".into();
+        cfg.webhook_secret = "feishu_secret_xyz".into();
+        let j = dispatch(&at, &cfg, &Method::Get, "/api/config", &empty_q(), &Json::Null);
+        assert_eq!(j["ok"], Json::Bool(true));
+        assert_eq!(j["config"]["password"], Json::String(String::new()));
+        assert_eq!(j["config"]["webhook_secret"], Json::String(String::new()));
+        assert_eq!(j["config"]["has_password"], Json::Bool(true));
+        assert_eq!(j["config"]["has_webhook_secret"], Json::Bool(true));
+        assert!(!j.to_string().contains("super_secret_pw"));
+        assert!(!j.to_string().contains("feishu_secret_xyz"));
     }
 }

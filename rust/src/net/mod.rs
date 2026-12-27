@@ -51,15 +51,16 @@ pub use iface::{
     status, teardown_iface, NetStatus,
 };
 pub use probe::{
-    check_connectivity4, check_connectivity6, data_health, data_plane_stalled, detect_dev,
-    downlink_unbound, foreign_ifaces_on_dev, DataHealth,
+    check_connectivity4, check_connectivity4_with, check_connectivity6, check_connectivity6_with,
+    data_health, data_health_for, data_plane_stalled, detect_dev, downlink_unbound,
+    foreign_ifaces_on_dev, parse_probe_targets, DataHealth,
 };
 pub use shell::{failed, real, sh, uci, uci_batch, RunMode};
 pub use ttl::{status as ttl_status, sync as sync_ttl, TtlStatus};
 pub use v6::{
     apply_ipv6_addr, enable_and_solicit_v6_ra, enable_v6_ra, has_global_v6, needs_refresh,
-    ra_v6_ready, refresh_ipv6_iface, solicit_and_wait_ra, trigger_rs, v6_dhcp_mode, v6_managed,
-    v6_ra_mode, v6_static_mode, RefreshKind, V6_FALLBACK_METRIC,
+    ra_v6_ready, refresh_ipv6_iface, solicit_and_wait_ra, sync_v6_lan_relay, trigger_rs,
+    v6_dhcp_mode, v6_managed, v6_ra_mode, v6_static_mode, RefreshKind, V6_FALLBACK_METRIC,
 };
 
 /// 数据网卡驱动白名单（不含 `ccmni`：它属于 AP 域，主机侧不可见）。

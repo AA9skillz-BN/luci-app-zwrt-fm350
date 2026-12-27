@@ -11,7 +11,8 @@ use crate::config::Config;
 
 const STATE_PATH: &str = "/etc/fm350-traffic.json";
 const FLUSH_INTERVAL_SECS: u64 = 300;
-const FLUSH_DELTA_BYTES: u64 = 5 * 1024 * 1024;
+const FLUSH_DELTA_BYTES: u64 = 512 * 1024 * 1024;
+const SAMPLE_DEDUP_MS: u128 = 500;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PersistedTraffic {
@@ -165,43 +166,52 @@ pub fn sample(cfg: &Config) -> TrafficSnapshot {
     }
 
     if !dev.is_empty() {
-        if g.last_dev != dev {
-            g.last_dev = dev.clone();
-            g.last_raw_rx = None;
-            g.last_raw_tx = None;
-            g.last_sample_at = None;
-        }
-        if let (Some(rx), Some(tx)) = (read_sysfs_u64(&dev, "rx_bytes"), read_sysfs_u64(&dev, "tx_bytes")) {
-            let now = Instant::now();
-            if let (Some(prev_rx), Some(prev_tx), Some(prev_t)) =
-                (g.last_raw_rx, g.last_raw_tx, g.last_sample_at)
-            {
-                let drx = if rx >= prev_rx { rx - prev_rx } else { rx };
-                let dtx = if tx >= prev_tx { tx - prev_tx } else { tx };
-                let secs = now.duration_since(prev_t).as_secs_f64();
-                if secs >= 0.25 {
-                    g.rx_bps = ((drx as f64) / secs) as u64;
-                    g.tx_bps = ((dtx as f64) / secs) as u64;
-                }
-                g.persisted.today_rx = g.persisted.today_rx.saturating_add(drx);
-                g.persisted.today_tx = g.persisted.today_tx.saturating_add(dtx);
-                g.persisted.month_rx = g.persisted.month_rx.saturating_add(drx);
-                g.persisted.month_tx = g.persisted.month_tx.saturating_add(dtx);
-                g.persisted.total_rx = g.persisted.total_rx.saturating_add(drx);
-                g.persisted.total_tx = g.persisted.total_tx.saturating_add(dtx);
-                g.dirty_bytes = g.dirty_bytes.saturating_add(drx).saturating_add(dtx);
+        let same_dev = g.last_dev == dev;
+        let too_soon = same_dev
+            && !rollover
+            && g.last_sample_at
+                .map(|t| t.elapsed().as_millis() < SAMPLE_DEDUP_MS)
+                .unwrap_or(false);
+        if !too_soon {
+            if !same_dev {
+                g.last_dev = dev.clone();
+                g.last_raw_rx = None;
+                g.last_raw_tx = None;
+                g.last_sample_at = None;
             }
-            g.last_raw_rx = Some(rx);
-            g.last_raw_tx = Some(tx);
-            g.last_sample_at = Some(now);
+            if let (Some(rx), Some(tx)) = (read_sysfs_u64(&dev, "rx_bytes"), read_sysfs_u64(&dev, "tx_bytes")) {
+                let now = Instant::now();
+                if let (Some(prev_rx), Some(prev_tx), Some(prev_t)) =
+                    (g.last_raw_rx, g.last_raw_tx, g.last_sample_at)
+                {
+                    let drx = if rx >= prev_rx { rx - prev_rx } else { rx };
+                    let dtx = if tx >= prev_tx { tx - prev_tx } else { tx };
+                    let secs = now.duration_since(prev_t).as_secs_f64();
+                    if secs >= 0.25 {
+                        g.rx_bps = ((drx as f64) / secs) as u64;
+                        g.tx_bps = ((dtx as f64) / secs) as u64;
+                    }
+                    g.persisted.today_rx = g.persisted.today_rx.saturating_add(drx);
+                    g.persisted.today_tx = g.persisted.today_tx.saturating_add(dtx);
+                    g.persisted.month_rx = g.persisted.month_rx.saturating_add(drx);
+                    g.persisted.month_tx = g.persisted.month_tx.saturating_add(dtx);
+                    g.persisted.total_rx = g.persisted.total_rx.saturating_add(drx);
+                    g.persisted.total_tx = g.persisted.total_tx.saturating_add(dtx);
+                    g.dirty_bytes = g.dirty_bytes.saturating_add(drx).saturating_add(dtx);
+                }
+                g.last_raw_rx = Some(rx);
+                g.last_raw_tx = Some(tx);
+                g.last_sample_at = Some(now);
+            }
         }
     }
 
     let due_flush = rollover
         || g.dirty_bytes >= FLUSH_DELTA_BYTES
-        || g.last_flush_at
-            .map(|t| t.elapsed().as_secs() >= FLUSH_INTERVAL_SECS)
-            .unwrap_or(g.dirty_bytes > 0);
+        || (g.dirty_bytes > 0
+            && g.last_flush_at
+                .map(|t| t.elapsed().as_secs() >= FLUSH_INTERVAL_SECS)
+                .unwrap_or(true));
     if due_flush {
         save_persisted(&g.persisted);
         g.dirty_bytes = 0;
@@ -270,5 +280,6 @@ mod tests {
         assert_eq!(cycle_key_for(2026, 12, 8, 15), "2026-11-d15");
         assert_eq!(cycle_key_for(2026, 1, 5, 10), "2025-12-d10");
         assert_eq!(cycle_key_for(2026, 1, 10, 10), "2026-01-d10");
+        assert!(FLUSH_DELTA_BYTES >= 512 * 1024 * 1024, "5G traffic flush threshold must be >=512 MiB to prevent flash wear");
     }
 }

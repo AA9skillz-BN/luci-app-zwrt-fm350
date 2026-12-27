@@ -46,9 +46,15 @@ pub fn line_has_metric(line: &str, metric: u32) -> bool {
     }
 }
 
+fn multiwan_failover_active() -> bool {
+    let (ok, out) = real("uci -q get fm350.multiwan.failover_enable 2>/dev/null");
+    ok && out.trim() == "1"
+}
+
 /// 路由守护：netifd 不会为无网关接口下发设备路由，这里周期补齐。
 ///
-/// IPv4 与 IPv6 各自独立检查；返回是否执行了补齐动作。
+/// IPv4 与 IPv6 各自独立检查；当 Multi-WAN failover 开启时 IPv4 默认路由让权给
+/// `zwrt-wan-failover`，避免双端反复争抢默认路由 metric。
 pub fn route_guard(cfg: &Config) -> bool {
     if !cfg.route_guard {
         return false;
@@ -59,20 +65,22 @@ pub fn route_guard(cfg: &Config) -> bool {
     };
     let mut acted = false;
 
-    // ---- IPv4：只有当接口确实拿到地址时才补路由，避免空路由污染主表
-    let (_, out) = real(&format!("ip -o -4 addr show dev {} 2>/dev/null", dev));
-    if out.contains("inet ") {
-        let wanted = match current_gateway(cfg) {
-            Some(gw) => format!("default via {} dev {} metric {}", gw, dev, cfg.metric),
-            None => format!("default dev {} metric {}", dev, cfg.metric),
-        };
-        let (_, routes) = real(&format!("ip route show dev {} 2>/dev/null", dev));
-        let has_wanted = routes
-            .lines()
-            .any(|l| l.trim().starts_with("default") && line_has_metric(l, cfg.metric));
-        if !has_wanted {
-            let (ok, _) = real(&format!("ip route replace {}", wanted));
-            acted = acted || ok;
+    // ---- IPv4：Multi-WAN failover 开启时让权，否则缺路由时按 cfg.metric 补齐
+    if !multiwan_failover_active() {
+        let (_, out) = real(&format!("ip -o -4 addr show dev {} 2>/dev/null", dev));
+        if out.contains("inet ") {
+            let wanted = match current_gateway(cfg) {
+                Some(gw) => format!("default via {} dev {} metric {}", gw, dev, cfg.metric),
+                None => format!("default dev {} metric {}", dev, cfg.metric),
+            };
+            let (_, routes) = real(&format!("ip route show dev {} 2>/dev/null", dev));
+            let has_wanted = routes
+                .lines()
+                .any(|l| l.trim().starts_with("default") && line_has_metric(l, cfg.metric));
+            if !has_wanted {
+                let (ok, _) = real(&format!("ip route replace {}", wanted));
+                acted = acted || ok;
+            }
         }
     }
 
@@ -194,14 +202,18 @@ pub fn reset_usb_data_dev(cfg: &Config) -> bool {
     // 3) 重新绑定。绑定偶发失败（实机第 1 次即成功，但必须留重试），
     //    失败时重复写入即可，不要据此判定设备已死。
     let mut bound = false;
+    let mut new_dev = dev.clone();
     for _ in 0..3 {
         let _ = real(&format!("echo {} > {}/bind 2>/dev/null", iface, bus));
         sleep(Duration::from_secs(4));
+        // 先重探新网口名，避免内核重绑定后改名导致死盯旧 dev 失败 12s
+        let cand = detect_dev(cfg).unwrap_or_else(|| dev.clone());
         let (ok_now, cur) = real(&format!(
             "basename $(readlink -f /sys/class/net/{}/device/driver 2>/dev/null) 2>/dev/null",
-            dev
+            cand
         ));
         if ok_now && cur.trim() == drv {
+            new_dev = cand;
             bound = true;
             break;
         }
@@ -210,11 +222,7 @@ pub fn reset_usb_data_dev(cfg: &Config) -> bool {
         return false;
     }
 
-    // 4) 重新识别 netdev 名并同步 uci，避免 netifd 盯错设备。
-    let new_dev = match detect_dev(cfg) {
-        Some(d) => d,
-        None => return false,
-    };
+    // 4) 同步新网口名到 uci，避免 netifd 盯错设备。
     if new_dev != dev {
         let _ = real(&format!(
             "uci -q set network.{}.device={}; uci -q commit network",
@@ -373,6 +381,7 @@ pub fn apply_after_dial(
     }
 
     let _ = super::ttl::sync(cfg);
+    super::v6::sync_v6_lan_relay(cfg);
     mark_applied(cfg);
     Ok(last)
 }

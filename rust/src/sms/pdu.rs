@@ -15,8 +15,12 @@
 //!
 //! 编码（UCS2 / 8bit / 7bit）由 **TP-DCS 的 bit3-2** 决定，不由字符集命令决定。
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use super::gsm7;
-use super::{Sms, Storage};
+use super::{ConcatInfo, Sms, Storage};
+
+static CONCAT_REF_SEQ: AtomicU8 = AtomicU8::new(1);
 
 // ---------------------------------------------------------------- 十六进制
 
@@ -108,7 +112,38 @@ fn pack_count(ud: &[u8], udl: usize) -> usize {
     udl.min(cap)
 }
 
-/// 解析一条 SMS-DELIVER PDU。
+/// 从 UDH 中解析长短信拼接信息（IEI 0x00 8-bit ref / IEI 0x08 16-bit ref）。
+fn parse_udh_concat(udh: &[u8]) -> Option<ConcatInfo> {
+    let mut pos = 0usize;
+    while pos + 2 <= udh.len() {
+        let iei = udh[pos];
+        let iedl = udh[pos + 1] as usize;
+        pos += 2;
+        if pos + iedl > udh.len() {
+            break;
+        }
+        let data = &udh[pos..pos + iedl];
+        if iei == 0x00 && iedl == 3 && data[1] >= 1 && data[2] >= 1 {
+            return Some(ConcatInfo {
+                ref_id: data[0] as u16,
+                total: data[1],
+                seq: data[2],
+            });
+        }
+        if iei == 0x08 && iedl == 4 && data[2] >= 1 && data[3] >= 1 {
+            let ref_id = ((data[0] as u16) << 8) | (data[1] as u16);
+            return Some(ConcatInfo {
+                ref_id,
+                total: data[2],
+                seq: data[3],
+            });
+        }
+        pos += iedl;
+    }
+    None
+}
+
+/// 解析一条 SMS-DELIVER 或存储的 SMS-SUBMIT PDU（严格边界校验，永不 panic）。
 pub fn decode_pdu(index: i64, status: i64, pdu: &str) -> Result<Sms, String> {
     let b = hex_decode(pdu)?;
     if b.is_empty() {
@@ -118,41 +153,96 @@ pub fn decode_pdu(index: i64, status: i64, pdu: &str) -> Result<Sms, String> {
 
     // SMSC 信息（长度字节 + 内容）
     let smsc_len = b[i] as usize;
-    i += 1 + smsc_len;
-    if i + 2 > b.len() {
-        return Err("PDU 过短".to_string());
+    i = i
+        .checked_add(1)
+        .and_then(|x| x.checked_add(smsc_len))
+        .ok_or_else(|| "SMSC 长度溢出".to_string())?;
+    if i >= b.len() {
+        return Err("PDU 过短（SMSC 越界）".to_string());
     }
 
     let pdu_type = b[i];
     i += 1;
+    let mti = pdu_type & 0x03;
+    // SMS-SUBMIT (MTI == 0x01, 常见于 status >= 2 已发送存槽) 多一个 TP-MR 字节
+    let is_submit = mti == 0x01 || status >= 2 && mti == 0x01;
+    if is_submit {
+        if i >= b.len() {
+            return Err("PDU 过短（缺少 TP-MR）".to_string());
+        }
+        i += 1;
+    }
+
+    if i + 2 > b.len() {
+        return Err("PDU 过短（缺少地址头）".to_string());
+    }
     let addr_digits = b[i] as usize;
     i += 1;
     let addr_type = b[i];
     i += 1;
     let addr_octets = (addr_digits + 1) / 2;
-    let sender = format!(
-        "{}{}",
-        ton_prefix(addr_type),
-        swap_digits(&b[i..(i + addr_octets).min(b.len())], addr_digits)
-    );
+    if i.saturating_add(addr_octets) > b.len() {
+        return Err("PDU 过短（地址越界）".to_string());
+    }
+    let addr_slice = &b[i..i + addr_octets];
+    let sender = if (addr_type & 0x70) == 0x50 {
+        // 3GPP TS 23.040 Alphanumeric address (GSM-7 packed; addr_digits = semi-octets)
+        let septets = (addr_digits * 4) / 7;
+        let unpacked = gsm7::unpack7(addr_slice, septets);
+        gsm7::gsm7_to_string(&unpacked)
+    } else {
+        format!("{}{}", ton_prefix(addr_type), swap_digits(addr_slice, addr_digits))
+    };
     i += addr_octets;
 
-    let _tp_pid = *b.get(i).unwrap_or(&0);
+    if i + 2 > b.len() {
+        return Err("PDU 过短（缺少 PID/DCS）".to_string());
+    }
+    let _tp_pid = b[i];
     i += 1;
-    let tp_dcs = *b.get(i).unwrap_or(&0);
+    let tp_dcs = b[i];
     i += 1;
 
-    let timestamp = decode_timestamp(b.get(i..i + 7).unwrap_or(&[]));
-    i += 7;
+    let timestamp = if is_submit {
+        // SMS-SUBMIT 含可选 TP-VP（VPF = bits 4..3: 00=0B, 10=1B, 01/11=7B）
+        let vp_len = match (pdu_type >> 3) & 0x03 {
+            0x02 => 1usize,
+            0x01 | 0x03 => 7usize,
+            _ => 0usize,
+        };
+        if i.saturating_add(vp_len) > b.len() {
+            return Err("PDU 过短（TP-VP 越界）".to_string());
+        }
+        i += vp_len;
+        String::new()
+    } else {
+        if i + 7 > b.len() {
+            return Err("PDU 过短（时间戳越界）".to_string());
+        }
+        let ts = decode_timestamp(&b[i..i + 7]);
+        i += 7;
+        ts
+    };
 
-    let udl = *b.get(i).unwrap_or(&0) as usize;
+    if i >= b.len() {
+        return Err("PDU 过短（缺少 UDL）".to_string());
+    }
+    let udl = b[i] as usize;
     i += 1;
 
     // UDH：仅当 PDU-Type 的 UDHI 位（bit6）置位时存在
     let mut udh_octets = 0usize;
-    if pdu_type & 0x40 != 0 && i < b.len() {
+    let mut concat: Option<ConcatInfo> = None;
+    if pdu_type & 0x40 != 0 {
+        if i >= b.len() {
+            return Err("PDU 过短（缺少 UDHL）".to_string());
+        }
         let udhl = b[i] as usize;
         udh_octets = 1 + udhl;
+        if i.saturating_add(udh_octets) > b.len() {
+            return Err("PDU 过短（UDH 越界）".to_string());
+        }
+        concat = parse_udh_concat(&b[i + 1..i + udh_octets]);
         i += udh_octets;
     }
 
@@ -160,20 +250,22 @@ pub fn decode_pdu(index: i64, status: i64, pdu: &str) -> Result<Sms, String> {
 
     // 编码由 TP-DCS 的 bit3-2 决定：0x08=UCS2，0x04=8bit，其余=7bit
     let (text, encoding) = match tp_dcs & 0x0C {
-        0x08 => (
-            gsm7::ucs2_to_string(&ud[..ud.len().min(udl)]),
-            "UCS2".to_string(),
-        ),
-        0x04 => (String::from_utf8_lossy(ud).to_string(), "8BIT".to_string()),
+        0x08 => {
+            let body_bytes = udl.saturating_sub(udh_octets).min(ud.len());
+            (gsm7::ucs2_to_string(&ud[..body_bytes]), "UCS2".to_string())
+        }
+        0x04 => {
+            let body_bytes = udl.saturating_sub(udh_octets).min(ud.len());
+            (
+                String::from_utf8_lossy(&ud[..body_bytes]).to_string(),
+                "8BIT".to_string(),
+            )
+        }
         _ => {
-            let skip_bits = (udh_octets * 8 + 6) / 7;
-            let septets = pack_count(ud, udl);
-            let all = gsm7::unpack7(ud, septets);
-            let body = if skip_bits < all.len() {
-                all[skip_bits..].to_vec()
-            } else {
-                Vec::new()
-            };
+            let udh_septets = (udh_octets * 8 + 6) / 7;
+            let fill_bits = ((7 - (udh_octets * 8) % 7) % 7) as u8;
+            let want_septets = pack_count(ud, udl.saturating_sub(udh_septets));
+            let body = gsm7::unpack7_with_offset(ud, want_septets, fill_bits);
             (gsm7::gsm7_to_string(&body), "GSM7".to_string())
         }
     };
@@ -186,7 +278,64 @@ pub fn decode_pdu(index: i64, status: i64, pdu: &str) -> Result<Sms, String> {
         text,
         encoding,
         raw_pdu: pdu.to_string(),
+        concat,
+        parts: vec![index],
     })
+}
+
+/// 将带 UDH 的长短信分片按 `(sender, direction, ref_id, total)` 合并为逻辑短信，
+/// 保持各条短信的相对顺序；不完整分片仍保留 `concat` 与已有 `parts` 供前端/Webhook 识别。
+pub fn reassemble_messages(raw: Vec<Sms>) -> Vec<Sms> {
+    use std::collections::HashMap;
+    let mut order: Vec<Option<Sms>> = Vec::with_capacity(raw.len());
+    let mut groups: HashMap<(String, bool, u16, u8), (usize, Vec<(u8, Sms)>)> = HashMap::new();
+
+    for m in raw {
+        if let Some(c) = m.concat {
+            if c.total > 1 {
+                let key = (m.sender.clone(), m.status >= 2, c.ref_id, c.total);
+                if let Some((_, list)) = groups.get_mut(&key) {
+                    if !list.iter().any(|(s, _)| *s == c.seq) {
+                        list.push((c.seq, m));
+                    }
+                } else {
+                    let slot = order.len();
+                    order.push(None);
+                    groups.insert(key, (slot, vec![(c.seq, m)]));
+                }
+                continue;
+            }
+        }
+        order.push(Some(m));
+    }
+
+    for ((_, _, ref_id, total), (slot, mut list)) in groups {
+        list.sort_by_key(|(seq, _)| *seq);
+        let mut merged = list[0].1.clone();
+        let mut text = String::new();
+        let mut parts = Vec::with_capacity(list.len());
+        for (_, item) in &list {
+            text.push_str(&item.text);
+            parts.push(item.index);
+            if merged.timestamp.is_empty() && !item.timestamp.is_empty() {
+                merged.timestamp = item.timestamp.clone();
+            }
+            // 任意分片未读（status==0）则整体标未读
+            if item.status == 0 {
+                merged.status = 0;
+            }
+        }
+        merged.text = text;
+        merged.parts = parts;
+        merged.concat = Some(ConcatInfo {
+            ref_id,
+            total,
+            seq: list[0].0,
+        });
+        order[slot] = Some(merged);
+    }
+
+    order.into_iter().flatten().collect()
 }
 
 /// 解析 `AT+CMGL=4` 的整段响应。
@@ -309,6 +458,131 @@ pub fn build_submit_pdu(number: &str, text: &str) -> Result<(String, usize), Str
     let mut full = vec![0x00u8];
     full.extend_from_slice(&tpdu);
     Ok((hex_encode(&full), tpdu.len()))
+}
+
+/// 构造一条或多条 SMS-SUBMIT PDU（自动支持长短信 0x00 UDH 分片：GSM-7 >160 按 153 分片，UCS2 >70 按 67 分片）。
+pub fn build_submit_pdus(number: &str, text: &str) -> Result<Vec<(String, usize)>, String> {
+    if let Ok(single) = build_submit_pdu(number, text) {
+        return Ok(vec![single]);
+    }
+    let (addr_type, digits) = if let Some(d) = number.strip_prefix('+') {
+        (0x91u8, d.to_string())
+    } else if number.starts_with("86") {
+        (0x91u8, number.to_string())
+    } else {
+        (0x81u8, number.to_string())
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err("收件人号码格式无效".to_string());
+    }
+    if digits.len() > 20 {
+        return Err("收件人号码过长（最多 20 位数字）".to_string());
+    }
+    let chars: Vec<char> = digits.chars().collect();
+    let mut addr_bytes = Vec::new();
+    let mut k = 0usize;
+    while k < chars.len() {
+        let hi = chars[k].to_digit(10).unwrap_or(0) as u8;
+        let lo = chars
+            .get(k + 1)
+            .and_then(|c| c.to_digit(10))
+            .unwrap_or(0xF) as u8;
+        addr_bytes.push((lo << 4) | hi);
+        k += 2;
+    }
+
+    let ref_id = CONCAT_REF_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut out = Vec::new();
+
+    if let Some(septets) = gsm7::string_to_gsm7(text) {
+        // 按 153 septet 分片，避免把 0x1B 转义对截断在两片之间
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut idx = 0usize;
+        while idx < septets.len() {
+            let need = if septets[idx] == 0x1B && idx + 1 < septets.len() { 2 } else { 1 };
+            if !cur.is_empty() && cur.len() + need > 153 {
+                chunks.push(cur);
+                cur = Vec::new();
+            }
+            cur.push(septets[idx]);
+            if need == 2 {
+                cur.push(septets[idx + 1]);
+            }
+            idx += need;
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        if chunks.len() > 10 {
+            return Err("长短信分片超过 10 片上限，请精简内容".to_string());
+        }
+        let total = chunks.len() as u8;
+        for (i, ch) in chunks.iter().enumerate() {
+            let mut tpdu = Vec::new();
+            tpdu.push(0x41); // SMS-SUBMIT + UDHI
+            tpdu.push(0x00);
+            tpdu.push(digits.len() as u8);
+            tpdu.push(addr_type);
+            tpdu.extend_from_slice(&addr_bytes);
+            tpdu.push(0x00); // TP-PID
+            tpdu.push(0x00); // TP-DCS: 7-bit
+            tpdu.push((7 + ch.len()) as u8); // 6B UDH + 1 fill bit = 7 septets
+            tpdu.extend_from_slice(&[0x05, 0x00, 0x03, ref_id, total, (i + 1) as u8]);
+            tpdu.extend_from_slice(&gsm7::pack7_with_offset(ch, 1));
+            let mut full = vec![0x00u8];
+            full.extend_from_slice(&tpdu);
+            out.push((hex_encode(&full), tpdu.len()));
+        }
+    } else {
+        // UCS2：每片最多 67 个 UTF-16 码元（134 字节），不拆分 UTF-16 代理对
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut chunks: Vec<Vec<u16>> = Vec::new();
+        let mut cur: Vec<u16> = Vec::new();
+        let mut idx = 0usize;
+        while idx < units.len() {
+            let is_high = (0xD800..=0xDBFF).contains(&units[idx]) && idx + 1 < units.len();
+            let need = if is_high { 2 } else { 1 };
+            if !cur.is_empty() && cur.len() + need > 67 {
+                chunks.push(cur);
+                cur = Vec::new();
+            }
+            cur.push(units[idx]);
+            if need == 2 {
+                cur.push(units[idx + 1]);
+            }
+            idx += need;
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        if chunks.len() > 10 {
+            return Err("长短信分片超过 10 片上限，请精简内容".to_string());
+        }
+        let total = chunks.len() as u8;
+        for (i, ch) in chunks.iter().enumerate() {
+            let mut body = Vec::with_capacity(ch.len() * 2);
+            for u in ch {
+                body.push((u >> 8) as u8);
+                body.push((u & 0xFF) as u8);
+            }
+            let mut tpdu = Vec::new();
+            tpdu.push(0x41); // SMS-SUBMIT + UDHI
+            tpdu.push(0x00);
+            tpdu.push(digits.len() as u8);
+            tpdu.push(addr_type);
+            tpdu.extend_from_slice(&addr_bytes);
+            tpdu.push(0x00); // TP-PID
+            tpdu.push(0x08); // TP-DCS: UCS2
+            tpdu.push((6 + body.len()) as u8);
+            tpdu.extend_from_slice(&[0x05, 0x00, 0x03, ref_id, total, (i + 1) as u8]);
+            tpdu.extend_from_slice(&body);
+            let mut full = vec![0x00u8];
+            full.extend_from_slice(&tpdu);
+            out.push((hex_encode(&full), tpdu.len()));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -465,5 +739,85 @@ mod tests {
         assert_eq!(s.total, 50);
         let empty = parse_storage("");
         assert_eq!(empty.mem, "SM");
+    }
+
+    #[test]
+    fn truncated_oa_and_udh_pdus_return_err_without_panicking() {
+        // OA claims 20 digits (10 octets) but PDU ends immediately after addr_type
+        assert!(decode_pdu(1, 0, "00041491").is_err());
+        // UDHI=1 (0x44), udhl=0x20 (32 bytes) exceeds remaining PDU bytes
+        assert!(decode_pdu(2, 0, "00440281100000214013069180300520AABB").is_err());
+    }
+
+    #[test]
+    fn decode_alphanumeric_sender_and_gsm7_udh_and_ucs2_udh() {
+        // 1) Alphanumeric sender "ZWRT" (TON=0x50, 4 chars = 7 semi-octets)
+        let alpha_septets = gsm7::string_to_gsm7("ZWRT").unwrap();
+        let alpha_packed = gsm7::pack7(&alpha_septets);
+        let body_septets = gsm7::string_to_gsm7("Hello").unwrap();
+        let mut pdu_alpha = vec![0x00u8, 0x04, (alpha_packed.len() * 2) as u8, 0xD0];
+        pdu_alpha.extend_from_slice(&alpha_packed);
+        pdu_alpha.extend_from_slice(&[0x00, 0x00, 0x21, 0x40, 0x13, 0x06, 0x91, 0x80, 0x30]);
+        pdu_alpha.push(body_septets.len() as u8);
+        pdu_alpha.extend_from_slice(&gsm7::pack7(&body_septets));
+        let sms_alpha = decode_pdu(10, 0, &hex_encode(&pdu_alpha)).unwrap();
+        assert_eq!(sms_alpha.sender, "ZWRT");
+        assert_eq!(sms_alpha.text, "Hello");
+
+        // 2) GSM-7 multipart UDH (6 bytes: 05 00 03 2A 02 01) + 1 fill bit + "HelloWorld"
+        // Pack 7 dummy septets (representing 48 UDH bits + 1 fill bit = 49 bits) + body, then replace first 6 bytes with UDH
+        let msg_septets = gsm7::string_to_gsm7("HelloWorld").unwrap();
+        let mut padded = vec![0u8; 7];
+        padded.extend_from_slice(&msg_septets);
+        let mut ud_all = gsm7::pack7(&padded);
+        let udh = [0x05u8, 0x00, 0x03, 0x2A, 0x02, 0x01];
+        ud_all[..6].copy_from_slice(&udh);
+        let mut pdu_g7 = vec![0x00u8, 0x44, 4, 0x81, 0x01, 0x00, 0x00, 0x00];
+        pdu_g7.extend_from_slice(&[0x21, 0x40, 0x13, 0x06, 0x91, 0x80, 0x30]);
+        pdu_g7.push((7 + msg_septets.len()) as u8);
+        pdu_g7.extend_from_slice(&ud_all);
+        let sms_g7 = decode_pdu(11, 0, &hex_encode(&pdu_g7)).unwrap();
+        assert_eq!(sms_g7.text, "HelloWorld", "GSM-7 UDH fill bits & offset must preserve full text");
+
+        // 3) UCS2 multipart UDH (6 bytes + "你好" 4 bytes -> UDL=10, plus 2 trailing junk bytes)
+        let ucs2_body = gsm7::utf8_to_ucs2("你好");
+        let mut pdu_u2 = vec![0x00u8, 0x44, 4, 0x81, 0x01, 0x00, 0x00, 0x08];
+        pdu_u2.extend_from_slice(&[0x21, 0x40, 0x13, 0x06, 0x91, 0x80, 0x30]);
+        pdu_u2.push((6 + ucs2_body.len()) as u8);
+        pdu_u2.extend_from_slice(&[0x05, 0x00, 0x03, 0x33, 0x02, 0x01]);
+        pdu_u2.extend_from_slice(&ucs2_body);
+        pdu_u2.extend_from_slice(&[0x00, 0x41]); // trailing extra bytes beyond UDL
+        let sms_u2 = decode_pdu(12, 0, &hex_encode(&pdu_u2)).unwrap();
+        assert_eq!(sms_u2.text, "你好", "UCS2 UDH must subtract udh_octets from UDL");
+        assert_eq!(sms_u2.concat, Some(ConcatInfo { ref_id: 0x33, total: 2, seq: 1 }));
+    }
+
+    #[test]
+    fn multipart_submit_pdus_and_reassembly_roundtrip() {
+        let long_ascii = "A".repeat(153) + "B".repeat(50).as_str();
+        let pdus_g7 = build_submit_pdus("+8613800138000", &long_ascii).unwrap();
+        assert_eq!(pdus_g7.len(), 2);
+        let decoded_g7: Vec<Sms> = pdus_g7
+            .iter()
+            .enumerate()
+            .map(|(idx, (hex, _))| decode_pdu((idx + 1) as i64, 3, hex).unwrap())
+            .collect();
+        let merged_g7 = reassemble_messages(decoded_g7);
+        assert_eq!(merged_g7.len(), 1);
+        assert_eq!(merged_g7[0].text, long_ascii);
+        assert_eq!(merged_g7[0].parts, vec![1, 2]);
+
+        let long_cn = "中".repeat(67) + "文".repeat(20).as_str();
+        let pdus_u2 = build_submit_pdus("+8613800138000", &long_cn).unwrap();
+        assert_eq!(pdus_u2.len(), 2);
+        let decoded_u2: Vec<Sms> = pdus_u2
+            .iter()
+            .enumerate()
+            .map(|(idx, (hex, _))| decode_pdu((idx + 10) as i64, 3, hex).unwrap())
+            .collect();
+        let merged_u2 = reassemble_messages(decoded_u2);
+        assert_eq!(merged_u2.len(), 1);
+        assert_eq!(merged_u2[0].text, long_cn);
+        assert_eq!(merged_u2[0].parts, vec![10, 11]);
     }
 }

@@ -259,10 +259,8 @@ pub enum ReadError {
 
 /// 带上限的一行读取（半包 / 粘包天然由 `\n` 定界解决）。
 ///
-/// 返回 `Ok(true)` 表示超长（缓冲已截断在 `max`）；`Ok(false)` 表示拿到
-/// 一行（含"EOF 结尾的无换行残行"—— `nc < 文件` 时文件末尾可能没有
-/// 换行）。EOF 且无任何数据返回 `Ok(true)` 之外的 `Ok(false)` 空行？不：
-/// 空输入返回 `Ok(Ok(false))` 且 `line` 为空，由调用方按解析错误处理。
+/// 返回 `Err(ReadError::TooLong)` 表示超长；`Ok(true)` 表示对端在未发送任何字节时直接 EOF（静默关闭）；
+/// `Ok(false)` 表示成功读到一行（含 EOF 结尾的无换行残行）。
 pub async fn read_line_limited<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -273,16 +271,17 @@ pub async fn read_line_limited<R: tokio::io::AsyncRead + Unpin>(
     loop {
         let n = reader.read(&mut chunk).await.map_err(ReadError::Io)?;
         if n == 0 {
-            // EOF：有数据 = 无换行残行（合法），无数据 = 空行（解析会报错）。
+            return Ok(out.is_empty());
+        }
+        if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+            if out.len() + pos > max {
+                return Err(ReadError::TooLong);
+            }
+            out.extend_from_slice(&chunk[..pos]);
             return Ok(false);
         }
         if out.len() + n > max {
-            out.extend_from_slice(&chunk[..max.saturating_sub(out.len())]);
-            return Ok(true);
-        }
-        if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
-            out.extend_from_slice(&chunk[..pos]);
-            return Ok(false);
+            return Err(ReadError::TooLong);
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -377,10 +376,9 @@ mod tests {
             let mut r = tokio_test_stream(b"aaaaaaaaaa");
             let mut out = Vec::new();
             assert!(
-                read_line_limited(&mut r, &mut out, 4).await.unwrap(),
-                "超长应返回 true"
+                matches!(read_line_limited(&mut r, &mut out, 4).await, Err(ReadError::TooLong)),
+                "超长应返回 Err(ReadError::TooLong)"
             );
-            assert_eq!(out.len(), 4);
         });
     }
 
@@ -389,7 +387,7 @@ mod tests {
         block(async {
             let mut r = tokio_test_stream(b"");
             let mut out = Vec::new();
-            assert!(!read_line_limited(&mut r, &mut out, 64).await.unwrap());
+            assert!(read_line_limited(&mut r, &mut out, 64).await.unwrap(), "空 EOF 应返回 Ok(true)");
             assert!(out.is_empty());
         });
     }

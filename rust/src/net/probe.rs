@@ -154,13 +154,37 @@ pub struct DataHealth {
 /// **确定的发包尝试**。冻结形态的 stall 在计数上与「链路空闲」长得一模一样
 /// （两个计数器都不动），不主动发包就无法区分；而漏判的代价是整条链路持续
 /// 不通，一个包的开销可以忽略。
-pub fn data_health(dev: &str, probe: bool) -> Option<DataHealth> {
+/// 解析自定义 `net_guard_probes`（逗号/空白分隔）为 `(v4_targets, v6_targets)`；某栈为空时回落默认目标。
+pub fn parse_probe_targets(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() || t.starts_with('-') {
+            continue;
+        }
+        if crate::addr::is_valid_ipv4(t) {
+            v4.push(t.to_string());
+        } else if let Some(norm) = crate::addr::normalize_ipv6(t) {
+            v6.push(norm);
+        }
+    }
+    if v4.is_empty() {
+        v4 = NET_CHECK_TARGETS_V4.iter().map(|s| s.to_string()).collect();
+    }
+    if v6.is_empty() {
+        v6 = NET_CHECK_TARGETS_V6.iter().map(|s| s.to_string()).collect();
+    }
+    (v4, v6)
+}
+
+pub fn data_health_for(dev: &str, probe: bool, probes_cfg: &str) -> Option<DataHealth> {
     let mut sent = false;
     if probe {
-        if let Some(target) = NET_CHECK_TARGETS_V4.first() {
-            // 只发一个包、短超时：目的是制造一次 xmit 尝试，不关心是否收到回应。
+        let (v4, _) = parse_probe_targets(probes_cfg);
+        if let Some(target) = v4.first() {
             let _ = real(&format!(
-                "ping -c 1 -W 2 -I {} {} >/dev/null 2>&1",
+                "ping -c 1 -W 2 -I {} -- {} >/dev/null 2>&1",
                 dev, target
             ));
             sent = true;
@@ -177,6 +201,10 @@ pub fn data_health(dev: &str, probe: bool) -> Option<DataHealth> {
         tx_errors: rd("tx_errors")?,
         probe_sent: sent,
     })
+}
+
+pub fn data_health(dev: &str, probe: bool) -> Option<DataHealth> {
+    data_health_for(dev, probe, "")
 }
 
 /// 判定数据面是否卡死。
@@ -254,7 +282,7 @@ pub const NET_CHECK_TARGETS_V6: &[&str] = &["2400:3200::1", "2402:4e00::"];
 /// BusyBox 未合并 ping6 应用时回退 `ping6`。
 fn ping_iface(dev: &str, target: &str, timeout: u32) -> bool {
     let v4 = real(&format!(
-        "ping -c 1 -W {} -I {} {} >/dev/null 2>&1",
+        "ping -c 1 -W {} -I {} -- {} >/dev/null 2>&1",
         timeout, dev, target
     ));
     if v4.0 {
@@ -262,7 +290,7 @@ fn ping_iface(dev: &str, target: &str, timeout: u32) -> bool {
     }
     if target.contains(':') {
         return real(&format!(
-            "ping6 -c 1 -W {} -I {} {} >/dev/null 2>&1",
+            "ping6 -c 1 -W {} -I {} -- {} >/dev/null 2>&1",
             timeout, dev, target
         ))
         .0;
@@ -270,18 +298,22 @@ fn ping_iface(dev: &str, target: &str, timeout: u32) -> bool {
     false
 }
 
-/// IPv4 公网连通性探测：全部目标不可达才返回 false。
-///
-/// 判据是「真正能出去」，而不是「模组侧有地址」——PDP 激活、CGPADDR 有值
-/// 甚至 ARP 网关可解析都不代表运营商侧会话健康（基带附着但核心网承载丢失
-/// 时模组仍会代理 ARP 应答）。
-pub fn check_connectivity4(dev: &str) -> bool {
-    NET_CHECK_TARGETS_V4.iter().any(|t| ping_iface(dev, t, 3))
+pub fn check_connectivity4_with(dev: &str, probes_cfg: &str) -> bool {
+    let (v4, _) = parse_probe_targets(probes_cfg);
+    v4.iter().any(|t| ping_iface(dev, t, 3))
 }
 
-/// IPv6 公网连通性探测：与 v4 完全独立，任一目标可达即判定 v6 连通。
+pub fn check_connectivity6_with(dev: &str, probes_cfg: &str) -> bool {
+    let (_, v6) = parse_probe_targets(probes_cfg);
+    v6.iter().any(|t| ping_iface(dev, t, 3))
+}
+
+pub fn check_connectivity4(dev: &str) -> bool {
+    check_connectivity4_with(dev, "")
+}
+
 pub fn check_connectivity6(dev: &str) -> bool {
-    NET_CHECK_TARGETS_V6.iter().any(|t| ping_iface(dev, t, 3))
+    check_connectivity6_with(dev, "")
 }
 
 #[cfg(test)]
@@ -304,6 +336,14 @@ mod tests {
             probe_sent: true,
         };
         assert!(data_plane_stalled(&a, &stalled));
+
+        // Custom probes split v4/v6 and fallback per-family
+        let (v4, v6) = parse_probe_targets("1.1.1.1, 2606:4700:4700::1111, -f8.8.8.8");
+        assert_eq!(v4, vec!["1.1.1.1"]);
+        assert_eq!(v6, vec!["2606:4700:4700::1111"]);
+        let (dv4, dv6) = parse_probe_targets("");
+        assert_eq!(dv4, vec!["223.5.5.5", "119.29.29.29"]);
+        assert_eq!(dv6, vec!["2400:3200::1", "2402:4e00::"]);
 
         // 正常链路：tx_packets 在涨（即便同时有零星错误）
         let healthy = DataHealth {

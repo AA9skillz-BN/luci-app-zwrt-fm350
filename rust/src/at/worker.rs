@@ -26,7 +26,7 @@
 //! 破坏半双工 AT 会话的问答状态，任务照常跑完。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{
@@ -43,14 +43,22 @@ use crate::config::Config;
 /// 的线程），由看门狗执行 USB 复位并退出进程，交 procd 重拉自愈。
 const JOB_CAP_MS: u64 = 95_000;
 
-/// 当前任务的起始时刻（unix 毫秒）；0 = 空闲。看门狗据此判定阻塞。
+/// 当前任务的起始时刻（相对单调基准的毫秒数，>=1；0 = 空闲）。看门狗据此判定阻塞。
 static JOB_START_MS: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn mono_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// 单调时钟毫秒值（>= 1，保留 0 表示空闲），彻底免疫无 RTC 路由器的 NTP 跳变。
+pub(crate) fn now_ms() -> u64 {
+    (mono_epoch().elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// 纯函数：判断看门狗是否超时（使用 `saturating_sub`，杜绝逆向跳变下溢 panic）。
+pub(crate) fn job_timed_out(start_ms: u64, current_ms: u64, cap_ms: u64) -> bool {
+    start_ms != 0 && current_ms.saturating_sub(start_ms) > cap_ms
 }
 
 /// 独占持有的端口与全部守卫状态（**只能**在 worker 线程内触碰）。
@@ -372,7 +380,7 @@ fn spawn_watchdog() {
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let start = JOB_START_MS.load(Ordering::Relaxed);
-            if start == 0 || now_ms() - start <= JOB_CAP_MS {
+            if !job_timed_out(start, now_ms(), JOB_CAP_MS) {
                 continue;
             }
             // 任务阻塞超过上限：先复位 USB（清 wedge），再退出自愈。
@@ -418,6 +426,16 @@ mod tests {
     }
 
     /// 经优先级队列投递的两个同级任务仍严格串行（先投递先完成）。
+    #[test]
+    fn monotonic_watchdog_is_immune_to_underflow_and_tracks_elapsed() {
+        assert!(!job_timed_out(0, 999_999, JOB_CAP_MS));
+        assert!(!job_timed_out(100_000, 50_000, JOB_CAP_MS), "backward diff must not panic or trip");
+        assert!(!job_timed_out(1_000, 1_000 + JOB_CAP_MS, JOB_CAP_MS));
+        assert!(job_timed_out(1_000, 1_001 + JOB_CAP_MS, JOB_CAP_MS));
+        let t1 = now_ms();
+        let t2 = now_ms();
+        assert!(t1 >= 1 && t2 >= t1);
+    }
     #[test]
     fn queue_executes_same_priority_jobs_in_order() {
         let w = spawn();

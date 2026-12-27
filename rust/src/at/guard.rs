@@ -20,11 +20,30 @@ const IMEI_FAMILIES: &[&str] = &["EGMREXT", "EGMR", "SIMEI", "CGSN", "SERIALNUM"
 ///   5. 含多行时**逐行**套用上述规则，任一行命中即拦截。
 ///      `AtPort::command` 会把 CR/LF 原样写给模组，不逐行检查就能用
 ///      `AT\r\nAT+EGMR=1,7,...` 绕过守卫。
+/// 按引号外分号 `;` 拆分 ITU-T V.250 链式 AT 命令，防止 `AT+CSQ;+EGMREXT=...` 绕过守卫。
+fn split_at_chain(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&line[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
 pub fn is_imei_write(cmd: &str) -> bool {
-    // 单条 AT 指令不允许夹带换行：`AT\r\nAT+EGMR=1,7,...` 这类输入会被串口
-    // 原样写出，模组会把每一行都当作独立指令执行。逐行判定而不是简单拦截
-    // 多行输入，既堵住夹带，又不影响确有需要的批量查询。
-    cmd.split(['\r', '\n']).any(is_imei_write_line)
+    // 单条 AT 指令不允许夹带换行或分号链式写入：逐行再按引号外 `;` 逐段判定。
+    cmd.split(['\r', '\n'])
+        .flat_map(split_at_chain)
+        .any(is_imei_write_line)
 }
 
 /// 判断单行指令是否为 IMEI / 串号写入。
@@ -147,6 +166,23 @@ mod tests {
         ] {
             assert!(is_imei_write(c), "换行夹带未被拦截: {:?}", c);
         }
+    }
+
+    #[test]
+    fn semicolon_chained_imei_writes_are_blocked() {
+        for c in [
+            "AT+CSQ;+EGMREXT=1,7,\"861234567890123\"",
+            "AT+CSQ; +EGMR=1,7,\"861234567890123\"",
+            "AT+EGMREXT=0,7;+SIMEI=861234567890123",
+            "at+csq;at+egmrext=1,7,\"123\"",
+        ] {
+            assert!(is_imei_write(c), "分号链式写入未被拦截: {:?}", c);
+        }
+        assert!(!is_imei_write("AT+CSQ;+EGMREXT=0,7"), "分号链式只读应放行");
+        assert!(
+            !is_imei_write("AT+CGDCONT=1,\"IPV4V6\",\"foo;+EGMREXT=1,7\""),
+            "引号内的分号片段不应误报"
+        );
     }
 
     #[test]

@@ -65,16 +65,51 @@ pub struct ArchiveStats {
     pub conversations: Vec<ConversationMeta>,
 }
 
-/// 记录指纹：与前端约定的「方向|号码|时间|内容」哈希。
-/// 前端删除时回传原始字段，后端算指纹，两端口径单一。
+/// 确定性 64-bit FNV-1a 哈希（跨 Rust 版本稳定，不依赖 `DefaultHasher`）。
+pub fn fnv1a64(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for &b in *p {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 记录指纹：与前端约定的「方向|号码|时间|内容」确定性 FNV-1a 哈希。
 pub fn fingerprint(direction: &str, number: &str, time: Option<&str>, content: &str) -> String {
+    format!(
+        "{:016x}",
+        fnv1a64(&[
+            direction.as_bytes(),
+            number.as_bytes(),
+            time.unwrap_or("").as_bytes(),
+            content.as_bytes()
+        ])
+    )
+}
+
+/// 兼容 v1.4.0 及更早版本的 `DefaultHasher` 指纹（供 `store_drop` 回退匹配旧记录）。
+pub fn legacy_fingerprint(
+    direction: &str,
+    number: &str,
+    time: Option<&str>,
+    content: &str,
+) -> String {
     let mut h = DefaultHasher::new();
     (direction, number, time.unwrap_or(""), content).hash(&mut h);
     format!("{:016x}", h.finish())
 }
 
-/// 会话文件名：号码哈希（避免把号码明文铺满 /usr/share）。
+/// 会话文件名：确定性 FNV-1a 号码哈希（避免把号码明文铺满 /usr/share）。
 fn path_for(number: &str) -> PathBuf {
+    archive_dir().join(format!("{:016x}.jsonl", fnv1a64(&[number.as_bytes()])))
+}
+
+fn legacy_path_for(number: &str) -> PathBuf {
     let mut h = DefaultHasher::new();
     number.hash(&mut h);
     archive_dir().join(format!("{:016x}.jsonl", h.finish()))
@@ -93,27 +128,21 @@ fn now_local() -> String {
 
 /// 追加一条发出记录。失败不影响调用方主流程（发送结论已由模组确认）。
 pub fn record_sent(number: &str, content: &str) {
+    let t = now_local();
+    let time_opt = if t.is_empty() { None } else { Some(t) };
     let rec = Record {
         direction: "sent".into(),
         number: number.to_string(),
         content: content.to_string(),
-        time: {
-            let t = now_local();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t)
-            }
-        },
+        fingerprint: fingerprint("sent", number, time_opt.as_deref(), content),
+        time: time_opt,
         time_approx: true,
-        fingerprint: fingerprint("sent", number, None, content),
     };
     let path = path_for(number);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        // 同指纹不重复追加（连点/重试保护的后端侧兜底）
         if read_records(number).iter().any(|r| r.fingerprint == rec.fingerprint) {
             return;
         }
@@ -123,16 +152,29 @@ pub fn record_sent(number: &str, content: &str) {
     }
 }
 
-/// 读某号码的全部归档记录（文件不存在 = 空会话）。
+/// 读某号码的全部归档记录（兼容读取新 FNV-1a 文件与旧 DefaultHasher 遗留文件）。
 pub fn read_records(number: &str) -> Vec<Record> {
-    let Ok(f) = std::fs::File::open(path_for(number)) else {
-        return Vec::new();
+    let mut out = Vec::new();
+    let p_new = path_for(number);
+    let p_old = legacy_path_for(number);
+    let paths: Vec<PathBuf> = if p_old != p_new {
+        vec![p_old, p_new]
+    } else {
+        vec![p_new]
     };
-    std::io::BufReader::new(f)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str(&l).ok())
-        .collect()
+    for p in paths {
+        let Ok(f) = std::fs::File::open(p) else {
+            continue;
+        };
+        for r in std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_str::<Record>(&l).ok())
+        {
+            out.push(r);
+        }
+    }
+    out
 }
 
 /// 归档统计：所有会话文件的聚合（store_stats）。
@@ -177,31 +219,54 @@ pub fn stats() -> ArchiveStats {
     st
 }
 
-/// 删除条件（store_drop）：号码必带；指纹列表 / 全部 二选一。
+/// 删除条件（store_drop）：号码必带；指纹列表 / 全部 二选一（兼容新 FNV-1a 与旧归档文件）。
 pub fn drop(number: &str, fingerprints: &[String], all: bool) -> usize {
-    let path = path_for(number);
+    let p_new = path_for(number);
+    let p_old = legacy_path_for(number);
+    let paths: Vec<PathBuf> = if p_old != p_new {
+        vec![p_new, p_old]
+    } else {
+        vec![p_new]
+    };
     if all {
-        return std::fs::remove_file(&path).map(|_| usize::MAX).unwrap_or(0);
+        let mut any = false;
+        for p in paths {
+            if std::fs::remove_file(&p).is_ok() {
+                any = true;
+            }
+        }
+        return if any { usize::MAX } else { 0 };
     }
     if fingerprints.is_empty() {
         return 0;
     }
-    let recs = read_records(number);
-    let keep: Vec<&Record> = recs
-        .iter()
-        .filter(|r| !fingerprints.iter().any(|f| f == &r.fingerprint))
-        .collect();
-    let removed = recs.len() - keep.len();
-    if removed > 0 {
-        if let Ok(mut f) = std::fs::File::create(&path) {
-            for r in keep {
-                if let Ok(line) = serde_json::to_string(r) {
-                    let _ = writeln!(f, "{}", line);
+    let mut removed_total = 0usize;
+    for path in paths {
+        let Ok(f) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let recs: Vec<Record> = std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        let keep: Vec<&Record> = recs
+            .iter()
+            .filter(|r| !fingerprints.iter().any(|fp| fp == &r.fingerprint))
+            .collect();
+        let removed = recs.len() - keep.len();
+        if removed > 0 {
+            removed_total += removed;
+            if let Ok(mut out) = std::fs::File::create(&path) {
+                for r in keep {
+                    if let Ok(line) = serde_json::to_string(r) {
+                        let _ = writeln!(out, "{}", line);
+                    }
                 }
             }
         }
     }
-    removed
+    removed_total
 }
 
 #[cfg(test)]
@@ -213,8 +278,13 @@ mod tests {
         let a = fingerprint("sent", "10001", Some("t"), "108");
         let b = fingerprint("sent", "10001", Some("t"), "108");
         let c = fingerprint("sent", "10001", Some("t"), "109");
+        let d = fingerprint("sent", "10001", Some("t2"), "108");
         assert_eq!(a, b);
         assert_ne!(a, c);
+        assert_ne!(a, d, "distinct timestamps produce distinct fingerprints");
+        // Deterministic FNV-1a across Rust versions
+        assert_eq!(a.len(), 16);
+        assert_ne!(legacy_fingerprint("sent", "10001", None, "108"), "");
     }
 
     #[test]

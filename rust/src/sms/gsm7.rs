@@ -13,16 +13,24 @@
 /// 查表会把 `@` 之后的字符整体错位，这是 PDU 解析最常见的错字来源。
 const GSM7_BASIC: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
 
-/// 7-bit 解包：8 位字节流 → septet 序列。
-///
-/// 是 7→8 打包的逆运算：低 7 位先出，跨字节的余位累加到下一次。
-pub fn unpack7(data: &[u8], septets: usize) -> Vec<u8> {
+/// 7-bit 解包（支持 UDH 填充位偏移 `fill_bits` ∈ 0..7）。
+pub fn unpack7_with_offset(data: &[u8], septets: usize, fill_bits: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(septets);
-    let mut acc: u16 = 0;
+    let mut acc: u32 = 0;
     let mut bits: u8 = 0;
+    let mut skip = fill_bits % 7;
     for byte in data {
-        acc |= (*byte as u16) << bits;
+        acc |= (*byte as u32) << bits;
         bits += 8;
+        if skip > 0 {
+            if bits >= skip {
+                acc >>= skip;
+                bits -= skip;
+                skip = 0;
+            } else {
+                continue;
+            }
+        }
         while bits >= 7 && out.len() < septets {
             out.push((acc & 0x7F) as u8);
             acc >>= 7;
@@ -32,21 +40,28 @@ pub fn unpack7(data: &[u8], septets: usize) -> Vec<u8> {
             break;
         }
     }
-    if out.len() < septets && bits >= 7 {
+    if out.len() < septets && skip == 0 && bits >= 7 {
         out.push((acc & 0x7F) as u8);
     }
     out
 }
 
-/// 7-bit 打包：septet 序列 → 8 位字节流。
-pub fn pack7(septets: &[u8]) -> Vec<u8> {
+/// 7-bit 解包：8 位字节流 → septet 序列。
+///
+/// 是 7→8 打包的逆运算：低 7 位先出，跨字节的余位累加到下一次。
+pub fn unpack7(data: &[u8], septets: usize) -> Vec<u8> {
+    unpack7_with_offset(data, septets, 0)
+}
+
+/// 7-bit 打包（支持前导 UDH 填充位偏移 `fill_bits` ∈ 0..7）。
+pub fn pack7_with_offset(septets: &[u8], fill_bits: u8) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut acc: u16 = 0;
-    let mut bits: u8 = 0;
+    let mut acc: u32 = 0;
+    let mut bits: u8 = fill_bits % 7;
     for s in septets {
-        acc |= ((*s & 0x7F) as u16) << bits;
+        acc |= ((*s & 0x7F) as u32) << bits;
         bits += 7;
-        if bits >= 8 {
+        while bits >= 8 {
             out.push((acc & 0xFF) as u8);
             acc >>= 8;
             bits -= 8;
@@ -56,6 +71,11 @@ pub fn pack7(septets: &[u8]) -> Vec<u8> {
         out.push((acc & 0xFF) as u8);
     }
     out
+}
+
+/// 7-bit 打包：septet 序列 → 8 位字节流。
+pub fn pack7(septets: &[u8]) -> Vec<u8> {
+    pack7_with_offset(septets, 0)
 }
 
 /// 扩展表字符（`ESC` 之后的那个 septet）。

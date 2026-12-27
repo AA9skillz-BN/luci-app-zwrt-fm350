@@ -158,6 +158,12 @@ pub struct Config {
     pub webhook_alert_quota: bool,
     /// 复用 Webhook 推送模组 ≥80°C 高温告警。
     pub webhook_alert_temp: bool,
+    /// 自定义 net_guard / data_guard 探测目标列表（逗号分隔 IPv4/IPv6；留空用默认 223.5.5.5 等）。
+    pub net_guard_probes: String,
+    /// 可选 IPv6 LAN 中继辅助（运营商仅下发单个 /64 无 PD 时自动配置 odhcpd relay）。
+    pub v6_lan_relay: bool,
+    /// 可选 SIM 存储 ≥90% 时自动清理最旧已读短信。
+    pub sms_auto_prune: bool,
 }
 
 impl Default for Config {
@@ -219,6 +225,9 @@ impl Default for Config {
             webhook_alert_net: false,
             webhook_alert_quota: false,
             webhook_alert_temp: false,
+            net_guard_probes: String::new(),
+            v6_lan_relay: false,
+            sms_auto_prune: false,
         }
     }
 }
@@ -336,7 +345,25 @@ pub fn load() -> Config {
         webhook_alert_net: opt_bool("webhook_alert_net", d.webhook_alert_net),
         webhook_alert_quota: opt_bool("webhook_alert_quota", d.webhook_alert_quota),
         webhook_alert_temp: opt_bool("webhook_alert_temp", d.webhook_alert_temp),
+        net_guard_probes: opt_str_keep_empty("net_guard_probes", &d.net_guard_probes),
+        v6_lan_relay: opt_bool("v6_lan_relay", d.v6_lan_relay),
+        sms_auto_prune: opt_bool("sms_auto_prune", d.sms_auto_prune),
     }
+}
+
+/// 序列化供 API 返回的脱敏配置：隐藏 `password`/`webhook_secret` 明文，补充 `has_password`/`has_webhook_secret`。
+pub fn redacted_json(cfg: &Config) -> serde_json::Value {
+    let mut c = cfg.clone();
+    let has_pw = !c.password.is_empty();
+    let has_ws = !c.webhook_secret.is_empty();
+    c.password.clear();
+    c.webhook_secret.clear();
+    let mut v = serde_json::to_value(&c).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("has_password".into(), serde_json::Value::Bool(has_pw));
+        obj.insert("has_webhook_secret".into(), serde_json::Value::Bool(has_ws));
+    }
+    v
 }
 
 /// 配置缓存：`load()` 每次要 fork 二十余次 `uci`，逐请求调用代价过高。
@@ -373,19 +400,23 @@ pub fn invalidate_cache() {
 
 // ---------------------------------------------------------------- 写入
 
-/// 保存配置：仅更新传入的字段，其余保持不变。
-pub fn save(patch: &serde_json::Value) -> Result<(), String> {
+/// 预处理保存补丁（纯函数，便于单测）：校验全部键名/取值，并实现空密码/空密钥默认保留、显式 `clear_*` 才清空。
+pub(crate) fn prepare_save_updates(
+    patch: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
     let obj = patch
         .as_object()
         .ok_or_else(|| "配置体必须为 JSON 对象".to_string())?;
 
-    // 首次写入时确保 section 存在
-    let _ = Command::new("uci")
-        .args(["set", &format!("{}.{}={}", PACKAGE, SECTION, PACKAGE)])
-        .status();
+    let flag_on = |k: &str| match obj.get(k) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    let clear_pw = flag_on("clear_password");
+    let clear_ws = flag_on("clear_webhook_secret");
 
-    // 先整体校验再落盘：若边写边校验，后面的字段非法时前面的 `uci set`
-    // 已经进入 delta 目录，可能被下一次无关的 commit 顺带生效，留下半套配置。
     let mut updates: Vec<(String, String)> = Vec::with_capacity(obj.len());
     for (k, v) in obj.iter() {
         let val = match v {
@@ -394,10 +425,44 @@ pub fn save(patch: &serde_json::Value) -> Result<(), String> {
             serde_json::Value::String(s) => s.clone(),
             _ => continue,
         };
+        if k == "clear_password" {
+            validate_value(k, &val)?;
+            if clear_pw {
+                updates.push(("password".to_string(), String::new()));
+            }
+            continue;
+        }
+        if k == "clear_webhook_secret" {
+            validate_value(k, &val)?;
+            if clear_ws {
+                updates.push(("webhook_secret".to_string(), String::new()));
+            }
+            continue;
+        }
+        if k == "password" && val.is_empty() && !clear_pw {
+            continue;
+        }
+        if k == "webhook_secret" && val.is_empty() && !clear_ws {
+            continue;
+        }
 
         validate_value(k, &val)?;
         updates.push((k.clone(), val));
     }
+    Ok(updates)
+}
+
+/// 保存配置：仅更新传入的字段，其余保持不变（保持 `config main 'main'` 节类型不变）。
+pub fn save(patch: &serde_json::Value) -> Result<(), String> {
+    let updates = prepare_save_updates(patch)?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    // 首次写入时确保 section 存在且类型为 `main`（不破坏原有 `config main 'main'`）
+    let _ = Command::new("uci")
+        .args(["set", &format!("{}.{}={}", PACKAGE, SECTION, SECTION)])
+        .status();
 
     for (k, val) in updates {
         uci_set(&k, &val)?;
@@ -584,8 +649,142 @@ fn validate_value(key: &str, val: &str) -> Result<(), String> {
                 val
             ))
         }
-        _ => Ok(()),
+        "cid" if val.parse::<u32>().map(|n| !(1..=16).contains(&n)).unwrap_or(true) => {
+            Err(format!("PDP 上下文 CID『{}』非法：必须是 1-16 的整数", val))
+        }
+        "metric" if val.parse::<u32>().map(|n| n > 65535).unwrap_or(true) => {
+            Err(format!("路由跃点 metric『{}』非法：应为 0-65535 的整数", val))
+        }
+        "baudrate"
+            if !matches!(
+                val,
+                "9600" | "19200" | "38400" | "57600" | "115200" | "230400" | "460800" | "921600"
+            ) =>
+        {
+            Err(format!("串口波特率『{}』不受支持", val))
+        }
+        "at_timeout" if val.parse::<u64>().map(|n| !(1..=60).contains(&n)).unwrap_or(true) => {
+            Err(format!("AT 超时『{}』非法：应为 1-60 秒", val))
+        }
+        "poll_interval" if val.parse::<u64>().map(|n| !(5..=3600).contains(&n)).unwrap_or(true) => {
+            Err(format!("轮询周期『{}』非法：应为 5-3600 秒", val))
+        }
+        "v6_poll_interval" | "v6_refresh_interval"
+            if val.parse::<u64>().map(|n| n > 86400).unwrap_or(true) =>
+        {
+            Err(format!("{}『{}』非法：应为 0-86400 秒", key, val))
+        }
+        "api_port" if val.parse::<u16>().map(|n| n < 1024).unwrap_or(true) => {
+            Err(format!("API 端口『{}』非法：应为 1024-65535", val))
+        }
+        "data_guard_rounds" | "net_guard_rounds"
+            if val.parse::<u32>().map(|n| !(1..=20).contains(&n)).unwrap_or(true) =>
+        {
+            Err(format!("{}『{}』非法：应为 1-20 轮", key, val))
+        }
+        "net_guard_probes" if !val.is_empty() && !is_valid_probe_list(val) => {
+            Err(format!(
+                "连通性探针列表『{}』非法：仅支持逗号分隔的合法 IPv4/IPv6 地址（最多 8 个）",
+                val
+            ))
+        }
+        "usb2_compat" if !matches!(val, "0" | "1" | "force") => {
+            Err(format!("usb2_compat『{}』非法：可选 0 / 1 / force", val))
+        }
+        "enabled"
+        | "ipv6"
+        | "dns_force"
+        | "extendprefix"
+        | "auto_dial"
+        | "route_guard"
+        | "data_guard"
+        | "net_guard"
+        | "eif_guard"
+        | "imei_write"
+        | "sshfwd_enable"
+        | "boot_recovery"
+        | "webhook_enable"
+        | "webhook_alert_net"
+        | "webhook_alert_quota"
+        | "webhook_alert_temp"
+        | "v6_lan_relay"
+        | "sms_auto_prune"
+        | "clear_password"
+        | "clear_webhook_secret" => {
+            if matches!(val, "0" | "1") {
+                Ok(())
+            } else {
+                Err(format!("布尔开关 {} 仅允许 0 或 1，当前为『{}』", key, val))
+            }
+        }
+        // 已通过前面所有条件校验的合法白名单键
+        "at_port"
+        | "billing_day"
+        | "quota_gb"
+        | "safe_lock_secs"
+        | "band_lock"
+        | "ttl_fix"
+        | "webhook_type"
+        | "webhook_url"
+        | "webhook_secret"
+        | "sshfwd_lan_port"
+        | "sshfwd_fwd_port"
+        | "dns4_primary"
+        | "dns4_secondary"
+        | "dns6_primary"
+        | "dns6_secondary"
+        | "iface"
+        | "iface_v6"
+        | "data_dev"
+        | "gateway"
+        | "netmask"
+        | "apn"
+        | "pdp_type"
+        | "username"
+        | "password"
+        | "auth"
+        | "gateway_mode"
+        | "v6_mode"
+        | "unbound_policy"
+        | "unbound_fallback_secs"
+        | "cid"
+        | "metric"
+        | "baudrate"
+        | "at_timeout"
+        | "poll_interval"
+        | "v6_poll_interval"
+        | "v6_refresh_interval"
+        | "api_port"
+        | "data_guard_rounds"
+        | "net_guard_rounds"
+        | "net_guard_probes"
+        | "usb2_compat" => Ok(()),
+        other => Err(format!("不支持的配置键『{}』", other)),
     }
+}
+
+fn is_valid_probe_list(s: &str) -> bool {
+    if s.len() > 256 {
+        return false;
+    }
+    let mut cnt = 0usize;
+    for tok in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('-') {
+            return false;
+        }
+        if !crate::addr::is_valid_ipv4(t) && crate::addr::normalize_ipv6(t).is_none() {
+            return false;
+        }
+        cnt += 1;
+        if cnt > 8 {
+            return false;
+        }
+    }
+    cnt > 0
 }
 
 /// 合法 APN：点分标签，仅字母数字与 `.` `-` `_`，总长 1-100。
@@ -793,5 +992,35 @@ mod tests {
         for v in ["0", "29", "3601", "-1", "abc", "600;reboot"] {
             assert!(validate_value("unbound_fallback_secs", v).is_err(), "{} 必须被拒", v);
         }
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_and_v150_keys_validated() {
+        assert!(validate_value("sshfwd_port", "22222").is_err(), "unknown key must be rejected");
+        assert!(validate_value("completely_unknown_key", "1").is_err());
+        assert!(validate_value("cid", "0").is_err());
+        assert!(validate_value("cid", "1").is_ok());
+        assert!(validate_value("v6_lan_relay", "1").is_ok());
+        assert!(validate_value("v6_lan_relay", "2").is_err());
+        assert!(validate_value("sms_auto_prune", "1").is_ok());
+        assert!(validate_value("net_guard_probes", "1.1.1.1,2606:4700:4700::1111").is_ok());
+        assert!(validate_value("net_guard_probes", "-f1.1.1.1").is_err());
+
+        // Empty password/webhook_secret preserved unless explicit clear_* flag is set
+        let kept = prepare_save_updates(&serde_json::json!({
+            "apn": "cmnet",
+            "password": "",
+            "webhook_secret": ""
+        }))
+        .unwrap();
+        assert_eq!(kept, vec![("apn".to_string(), "cmnet".to_string())]);
+
+        let cleared = prepare_save_updates(&serde_json::json!({
+            "clear_password": "1",
+            "clear_webhook_secret": true
+        }))
+        .unwrap();
+        assert!(cleared.iter().any(|(k, v)| k == "password" && v.is_empty()));
+        assert!(cleared.iter().any(|(k, v)| k == "webhook_secret" && v.is_empty()));
     }
 }

@@ -618,21 +618,38 @@ pub fn signal(at: &AtHandle, cfg: &Config) -> Signal {
         s.ber = v.get(1).and_then(|x| x.parse().ok());
     }
 
-    // EPS 注册状态（5G/LTE 优先）
-    let reg = run(at, cfg, at_cmd::CEREG_READ)
-        .or_else(|_| run(at, cfg, at_cmd::CREG_READ))
+    // EPS / 5GS 注册状态（先查 CEREG，未注册时补查 5G SA 专用 C5GREG，最后回落 CREG）
+    let mut rv = run(at, cfg, at_cmd::CEREG_READ)
+        .map(|r| super::f(&r, "+CEREG"))
         .unwrap_or_default();
-    let rv = super::f(&reg, "+CEREG");
-    let rv = if rv.is_empty() {
-        super::f(&reg, "+CREG")
-    } else {
-        rv
+    let mut is_5g_sa_reg = false;
+    let is_reg = |v: &[String]| {
+        matches!(
+            v.get(1).or_else(|| v.first()).map(|s| s.as_str()),
+            Some("1") | Some("5")
+        )
     };
+    if !is_reg(&rv) {
+        if let Ok(r5) = run(at, cfg, at_cmd::C5GREG_READ) {
+            let rv5 = super::f(&r5, "+C5GREG");
+            if is_reg(&rv5) || rv.is_empty() {
+                rv = rv5;
+                is_5g_sa_reg = true;
+            }
+        }
+    }
+    if rv.is_empty() {
+        if let Ok(rc) = run(at, cfg, at_cmd::CREG_READ) {
+            rv = super::f(&rc, "+CREG");
+        }
+    }
     if let Some(st) = rv.get(1).or_else(|| rv.first()) {
         s.reg_state = format!("{} ({})", reg_text(st), st);
     }
     if let Some(act) = rv.get(4) {
         s.rat = act_text(act).to_string();
+    } else if is_5g_sa_reg && is_reg(&rv) {
+        s.rat = "5G NR SA".to_string();
     }
     if rv.len() > 3 {
         s.lac = rv.get(2).cloned().unwrap_or_default();
