@@ -25,24 +25,16 @@
 					"ping",
 					"events",
 					"task",
-					"task_submit",
-					"task_cancel",
 					"multiwan_status"
 				],
 				"luci.fm350.sms": [
 					"list",
-					"storage",
-					"sms"
+					"sms_read"
 				]
 			},
 			"uci": [
 				"fm350"
-			],
-			"file": {
-				"/usr/sbin/fm350d": [
-					"exec"
-				]
-			}
+			]
 		},
 		"write": {
 			"ubus": {

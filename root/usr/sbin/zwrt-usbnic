@@ -7,8 +7,13 @@
 set -u
 
 SYSROOT="${ZWRT_FM350_SYSROOT:-}"
+EXEC_CMDS="${ZWRT_FM350_EXEC_CMDS:-0}"
 STATE_FILE="${SYSROOT}/tmp/zwrt-usbnic.state"
 IFACE_NAME="zwrt_usbwan"
+
+should_exec_cmds() {
+	[ -z "$SYSROOT" ] || [ "$EXEC_CMDS" = "1" ]
+}
 
 uci_get_mw() {
 	if [ -n "$SYSROOT" ] && [ -f "${SYSROOT}/etc/config/fm350" ]; then
@@ -58,17 +63,28 @@ is_usb_tether_dev() {
 
 attach_dev() {
 	local dev="$1"
-	local enabled metric
+	local enabled metric cur=""
 	enabled=$(uci_get_mw usbnic_enable)
 	[ "$enabled" = "0" ] && return 0
 	is_usb_tether_dev "$dev" || return 0
 	metric=$(uci_get_mw usbnic_metric)
 	[ -n "$metric" ] || metric="40"
 
+	[ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null | tr -d '\r\n')
+	if [ "$cur" = "$dev" ] && should_exec_cmds; then
+		local uci_dev uci_met is_up
+		uci_dev=$(uci -q get "network.${IFACE_NAME}.device" 2>/dev/null || true)
+		uci_met=$(uci -q get "network.${IFACE_NAME}.metric" 2>/dev/null || true)
+		is_up=$(ubus call "network.interface.${IFACE_NAME}" status 2>/dev/null | LC_ALL=C awk '/"up"[ \t]*:[ \t]*true/ { print 1; exit }')
+		if [ "$uci_dev" = "$dev" ] && [ "$uci_met" = "$metric" ] && [ "$is_up" = "1" ]; then
+			return 0
+		fi
+	fi
+
 	mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
 	printf '%s\n' "$dev" > "$STATE_FILE"
 
-	if [ -z "$SYSROOT" ]; then
+	if should_exec_cmds; then
 		uci -q set "network.${IFACE_NAME}=interface"
 		uci -q set "network.${IFACE_NAME}.proto=dhcp"
 		uci -q set "network.${IFACE_NAME}.device=${dev}"
@@ -86,7 +102,7 @@ attach_dev() {
 					*)
 						uci -q add_list "firewall.@zone[${zidx}].network=${IFACE_NAME}"
 						uci -q commit firewall
-						/etc/init.d/firewall reload >/dev/null 2>&1 &
+						[ -z "$SYSROOT" ] && /etc/init.d/firewall reload >/dev/null 2>&1 &
 						;;
 				esac
 				break
@@ -94,7 +110,7 @@ attach_dev() {
 			zidx=$((zidx + 1))
 		done
 
-		/etc/init.d/network reload >/dev/null 2>&1 || true
+		[ -z "$SYSROOT" ] && /etc/init.d/network reload >/dev/null 2>&1 || true
 		ifup "$IFACE_NAME" >/dev/null 2>&1 &
 	fi
 }
@@ -107,24 +123,32 @@ detach_dev() {
 		return 0
 	fi
 	rm -f "$STATE_FILE"
-	if [ -z "$SYSROOT" ]; then
-		ifdown "$IFACE_NAME" >/dev/null 2>&1 || true
+	if should_exec_cmds; then
+		local had_net=0
 		if uci -q get "network.${IFACE_NAME}" >/dev/null 2>&1; then
+			had_net=1
+			ifdown "$IFACE_NAME" >/dev/null 2>&1 || true
 			uci -q delete "network.${IFACE_NAME}"
 			uci -q commit network
-			/etc/init.d/network reload >/dev/null 2>&1 || true
+			[ -z "$SYSROOT" ] && /etc/init.d/network reload >/dev/null 2>&1 || true
 		fi
-		local zidx=0 zname
+		local zidx=0 zname nets
 		while zname=$(uci -q get "firewall.@zone[${zidx}].name"); do
 			if [ "$zname" = "wan" ]; then
-				uci -q del_list "firewall.@zone[${zidx}].network=${IFACE_NAME}" 2>/dev/null || true
-				uci -q commit firewall
-				/etc/init.d/firewall reload >/dev/null 2>&1 &
+				nets=$(uci -q get "firewall.@zone[${zidx}].network" 2>/dev/null || true)
+				case " $nets " in
+					*" ${IFACE_NAME} "*)
+						uci -q del_list "firewall.@zone[${zidx}].network=${IFACE_NAME}" 2>/dev/null || true
+						uci -q commit firewall
+						[ -z "$SYSROOT" ] && /etc/init.d/firewall reload >/dev/null 2>&1 &
+						;;
+				esac
 				break
 			fi
 			zidx=$((zidx + 1))
 		done
 	fi
+	return 0
 }
 
 scan_all() {

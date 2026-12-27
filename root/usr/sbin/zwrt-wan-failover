@@ -2,18 +2,40 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # zwrt-wan-failover — Zero-resident multi-egress (WAN / 5G FM350 / USB phone) metric failover.
 # Runs via procd trigger + 1-minute cron (only when failover_enable=1).
+# Pure POSIX sh + LC_ALL=C awk (zero jq dependency), 2-round fail/recover debounce,
+# stale default route cleanup, and best-effort nft flowtable + conntrack flush.
 
 set -u
 
 SYSROOT="${ZWRT_FM350_SYSROOT:-}"
+EXEC_CMDS="${ZWRT_FM350_EXEC_CMDS:-0}"
 STATE_JSON="${SYSROOT}/tmp/zwrt-multiwan.json"
+LOCK_FILE="${SYSROOT}/tmp/zwrt-wan-failover.lock"
 CRON_FILE="${SYSROOT}/etc/crontabs/root"
 CRON_TAG="# zwrt-wan-failover"
 CRON_LINE="* * * * * /usr/sbin/zwrt-wan-failover tick >/dev/null 2>&1 ${CRON_TAG}"
 
+should_exec_cmds() {
+	[ -z "$SYSROOT" ] || [ "$EXEC_CMDS" = "1" ]
+}
+
+json_esc() {
+	printf '%s' "${1:-}" | LC_ALL=C awk '
+		BEGIN { RS = "\0"; ORS = "" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "\\r")
+			gsub(/\n/, "\\n")
+			gsub(/\t/, "\\t")
+			print
+		}
+	'
+}
+
 uci_get_mw() {
 	if [ -n "$SYSROOT" ] && [ -f "${SYSROOT}/etc/config/fm350" ]; then
-		awk -v key="$1" '
+		LC_ALL=C awk -v key="$1" '
 			$1 == "config" && $2 == "multiwan" { in_sec = 1; next }
 			$1 == "config" { in_sec = 0 }
 			in_sec && $1 == "option" && $2 == key {
@@ -27,34 +49,163 @@ uci_get_mw() {
 
 probe_egress() {
 	local dev="$1" h1="$2" h2="$3"
-	if [ -n "$SYSROOT" ]; then
-		local mock="${SYSROOT}/tmp/zwrt-mw-probe-${dev}"
-		[ -r "$mock" ] && [ "$(cat "$mock" 2>/dev/null | tr -d '\r\n')" = "1" ] && return 0
+	if [ -n "$SYSROOT" ] && [ -r "${SYSROOT}/tmp/zwrt-mw-probe-${dev}" ]; then
+		[ "$(cat "${SYSROOT}/tmp/zwrt-mw-probe-${dev}" 2>/dev/null | tr -d '\r\n')" = "1" ] && return 0
 		return 1
 	fi
-	ping -I "$dev" -c 1 -W 2 "$h1" >/dev/null 2>&1 && return 0
-	[ -n "$h2" ] && ping -I "$dev" -c 1 -W 2 "$h2" >/dev/null 2>&1 && return 0
+	if ! should_exec_cmds; then
+		return 1
+	fi
+	ping -I "$dev" -c 2 -W 2 -- "$h1" >/dev/null 2>&1 && return 0
+	[ -n "$h2" ] && ping -I "$dev" -c 2 -W 2 -- "$h2" >/dev/null 2>&1 && return 0
 	return 1
 }
 
+# Pure LC_ALL=C awk parser for `ubus call network.interface.<iface> status`:
+# extracts top-level up/l3_device and specifically the IPv4 default route
+# (target == "0.0.0.0" && mask == 0), supporting PPPoE/P2P nexthop "0.0.0.0"
+# and ignoring IPv6 "::/0" or subnet routes that may precede it.
 iface_net_info() {
 	local iface="$1"
-	if [ -n "$SYSROOT" ]; then
-		local mf="${SYSROOT}/tmp/zwrt-mw-iface-${iface}"
-		[ -r "$mf" ] && cat "$mf"
+	if [ -n "$SYSROOT" ] && [ -r "${SYSROOT}/tmp/zwrt-mw-iface-${iface}" ]; then
+		cat "${SYSROOT}/tmp/zwrt-mw-iface-${iface}"
 		return 0
 	fi
-	ubus call "network.interface.${iface}" status 2>/dev/null | awk '
-		/"up":/ { if ($2 ~ /true/) up=1 }
-		/"l3_device":/ { gsub(/[",]/, "", $2); dev=$2 }
-		/"nexthop":/ { if (!gw) { gsub(/[",]/, "", $2); if ($2 != "0.0.0.0") gw=$2 } }
-		END { if (up && dev != "") printf "%s\t%s\n", dev, gw }
+	if ! should_exec_cmds; then
+		return 0
+	fi
+	ubus call "network.interface.${iface}" status 2>/dev/null | LC_ALL=C awk '
+		BEGIN {
+			depth = 0; want_route = 0; in_route = 0; route_depth = 0
+			up = 0; dev = ""; fallback_dev = ""; proto = ""
+			has_def4 = 0; gw = ""
+			r_target = ""; r_mask = ""; r_gw = ""
+		}
+		{
+			gsub(/[{}\[\],]/, "\n&\n")
+			n = split($0, parts, "\n")
+			for (i = 1; i <= n; i++) {
+				t = parts[i]
+				gsub(/^[ \t\r]+|[ \t\r]+$/, "", t)
+				if (t == "") continue
+				if (t == "{") {
+					depth++
+					if (in_route && depth == route_depth + 1) {
+						r_target = ""; r_mask = ""; r_gw = ""
+					}
+					continue
+				}
+				if (t == "}") {
+					if (in_route && depth == route_depth + 1) {
+						if (r_target == "0.0.0.0" && r_mask == "0") {
+							has_def4 = 1
+							gw = (r_gw != "") ? r_gw : "0.0.0.0"
+						}
+					}
+					depth--
+					continue
+				}
+				if (t == "[") {
+					if (want_route && depth == 1) {
+						in_route = 1
+						route_depth = depth
+						want_route = 0
+					}
+					continue
+				}
+				if (t == "]") {
+					if (in_route && depth == route_depth) in_route = 0
+					continue
+				}
+				if (t == ",") continue
+				if (depth == 1 && !in_route) {
+					if (t ~ /^"route"[ \t]*:/) { want_route = 1; continue }
+					if (t ~ /^"up"[ \t]*:[ \t]*true/) { up = 1; continue }
+					if (t ~ /^"l3_device"[ \t]*:/) {
+						v = t; sub(/^"l3_device"[ \t]*:[ \t]*"/, "", v); sub(/".*$/, "", v); dev = v; continue
+					}
+					if (t ~ /^"device"[ \t]*:/) {
+						v = t; sub(/^"device"[ \t]*:[ \t]*"/, "", v); sub(/".*$/, "", v); fallback_dev = v; continue
+					}
+					if (t ~ /^"proto"[ \t]*:/) {
+						v = t; sub(/^"proto"[ \t]*:[ \t]*"/, "", v); sub(/".*$/, "", v); proto = v; continue
+					}
+				}
+				if (in_route && depth == route_depth + 1) {
+					if (t ~ /^"target"[ \t]*:/) {
+						v = t; sub(/^"target"[ \t]*:[ \t]*"/, "", v); sub(/".*$/, "", v); r_target = v; continue
+					}
+					if (t ~ /^"mask"[ \t]*:/) {
+						v = t; sub(/^"mask"[ \t]*:[ \t]*/, "", v); gsub(/[^0-9].*$/, "", v); r_mask = v; continue
+					}
+					if (t ~ /^"nexthop"[ \t]*:/) {
+						v = t; sub(/^"nexthop"[ \t]*:[ \t]*"/, "", v); sub(/".*$/, "", v); r_gw = v; continue
+					}
+				}
+			}
+		}
+		END {
+			if (dev == "") dev = fallback_dev
+			if (up && dev != "") {
+				if (!has_def4 && (proto == "pppoe" || dev ~ /^pppoe-/)) {
+					gw = "0.0.0.0"
+				}
+				printf "%s\t%s\n", dev, gw
+			}
+		}
 	'
 }
 
+# Read previous active_egress and per-iface healthy/fail_streak/ok_streak from STATE_JSON without jq
+read_prev_active() {
+	[ -r "$STATE_JSON" ] || return 0
+	LC_ALL=C awk '
+		{
+			if (match($0, /"active_egress"[ \t]*:[ \t]*"[^"]*"/)) {
+				s = substr($0, RSTART, RLENGTH)
+				sub(/^"active_egress"[ \t]*:[ \t]*"/, "", s)
+				sub(/"$/, "", s)
+				print s
+				exit
+			}
+		}
+	' "$STATE_JSON" 2>/dev/null || true
+}
+
+read_prev_iface() {
+	local want="$1"
+	[ -r "$STATE_JSON" ] || return 0
+	LC_ALL=C awk -v want="$want" '
+		{
+			line = $0
+			gsub(/\{/, "\n{", line)
+			n = split(line, objs, "\n")
+			for (i = 1; i <= n; i++) {
+				o = objs[i]
+				if (index(o, "\"iface\":\"" want "\"") == 0) continue
+				h = (index(o, "\"healthy\":true") > 0) ? 1 : 0
+				fs = 0; os = 0
+				if (match(o, /"fail_streak":[0-9]+/)) {
+					s = substr(o, RSTART, RLENGTH); sub(/^"fail_streak":/, "", s); fs = s + 0
+				}
+				if (match(o, /"ok_streak":[0-9]+/)) {
+					s = substr(o, RSTART, RLENGTH); sub(/^"ok_streak":/, "", s); os = s + 0
+				}
+				printf "%d %d %d\n", h, fs, os
+				exit
+			}
+		}
+	' "$STATE_JSON" 2>/dev/null || true
+}
+
 sync_cron() {
+	local force_off="${1:-0}"
 	local enabled
-	enabled=$(uci_get_mw failover_enable)
+	if [ "$force_off" = "1" ]; then
+		enabled="0"
+	else
+		enabled=$(uci_get_mw failover_enable)
+	fi
 	mkdir -p "$(dirname "$CRON_FILE")" 2>/dev/null || true
 	[ -f "$CRON_FILE" ] || : > "$CRON_FILE"
 	local tmp="${CRON_FILE}.zwrtmw.$$"
@@ -62,18 +213,54 @@ sync_cron() {
 	if [ "$enabled" = "1" ]; then
 		printf '%s\n' "$CRON_LINE" >> "$tmp"
 	fi
+	if cmp -s "$tmp" "$CRON_FILE" 2>/dev/null; then
+		rm -f "$tmp"
+		return 0
+	fi
 	mv -f "$tmp" "$CRON_FILE"
 	if [ -z "$SYSROOT" ] && [ -x /etc/init.d/cron ]; then
 		/etc/init.d/cron reload >/dev/null 2>&1 || true
 	fi
 }
 
-do_tick() {
-	local enabled order h1 h2
+apply_route_metric() {
+	local dev="$1" gw="$2" metric="$3"
+	should_exec_cmds || return 0
+	# Delete stale default routes on this dev with a different metric first
+	local oldm
+	for oldm in $(ip -4 route show default dev "$dev" 2>/dev/null | LC_ALL=C awk -v want="$metric" '
+		{
+			m = ""
+			for (i = 1; i <= NF; i++) if ($i == "metric" && i < NF) m = $(i + 1)
+			if (m != "" && m != want) print m
+		}
+	'); do
+		ip route del default dev "$dev" metric "$oldm" >/dev/null 2>&1 || true
+	done
+	if [ "$gw" = "0.0.0.0" ]; then
+		ip route replace default dev "$dev" metric "$metric" >/dev/null 2>&1 || true
+	elif [ -n "$gw" ]; then
+		ip route replace default via "$gw" dev "$dev" metric "$metric" >/dev/null 2>&1 || true
+	fi
+}
+
+flush_stale_flows() {
+	should_exec_cmds || return 0
+	if command -v nft >/dev/null 2>&1; then
+		nft flush flowtable inet fw4 ft >/dev/null 2>&1 || true
+	fi
+	if command -v conntrack >/dev/null 2>&1; then
+		conntrack -F >/dev/null 2>&1 || true
+	fi
+}
+
+do_tick_inner() {
+	local enabled order h1 h2 prev_active
 	enabled=$(uci_get_mw failover_enable)
 	order=$(uci_get_mw primary_order); [ -n "$order" ] || order="wan,fm350,zwrt_usbwan"
 	h1=$(uci_get_mw probe_host); [ -n "$h1" ] || h1="223.5.5.5"
 	h2=$(uci_get_mw probe_host2); [ -n "$h2" ] || h2="119.29.29.29"
+	prev_active=$(read_prev_active)
 
 	local active="" items="" first_item=1
 	local idx=0
@@ -83,36 +270,103 @@ do_tick() {
 		IFS="$old_ifs"
 		[ -n "$iface" ] || continue
 		idx=$((idx + 1))
-		local info dev="" gw="" up=0 healthy=0
+		local info dev="" gw="" up=0 raw_ok=0 healthy=0 fail_streak=0 ok_streak=0
 		info=$(iface_net_info "$iface")
 		if [ -n "$info" ]; then
-			dev=$(printf '%s' "$info" | awk '{print $1}')
-			gw=$(printf '%s' "$info" | awk '{print $2}')
+			dev=$(printf '%s' "$info" | LC_ALL=C awk '{print $1}')
+			gw=$(printf '%s' "$info" | LC_ALL=C awk '{print $2}')
 			[ -n "$dev" ] && up=1
 		fi
 		if [ "$up" = "1" ] && probe_egress "$dev" "$h1" "$h2"; then
-			healthy=1
+			raw_ok=1
 		fi
+
+		local prev
+		prev=$(read_prev_iface "$iface")
+		if [ -z "$prev" ]; then
+			# Cold start: reflect immediate probe result so boot picks healthy egress without delay
+			if [ "$raw_ok" = "1" ]; then
+				healthy=1; ok_streak=1; fail_streak=0
+			else
+				healthy=0; fail_streak=1; ok_streak=0
+			fi
+		else
+			local ph pf po
+			ph=$(printf '%s' "$prev" | LC_ALL=C awk '{print $1}')
+			pf=$(printf '%s' "$prev" | LC_ALL=C awk '{print $2}')
+			po=$(printf '%s' "$prev" | LC_ALL=C awk '{print $3}')
+			if [ "$up" != "1" ]; then
+				healthy=0
+				fail_streak=$((pf + 1))
+				ok_streak=0
+			elif [ "$ph" = "1" ]; then
+				if [ "$raw_ok" = "1" ]; then
+					healthy=1; fail_streak=0; ok_streak=$((po + 1))
+				else
+					fail_streak=$((pf + 1)); ok_streak=0
+					if [ "$fail_streak" -ge 2 ]; then
+						healthy=0
+					else
+						healthy=1
+					fi
+				fi
+			else
+				if [ "$raw_ok" = "1" ]; then
+					ok_streak=$((po + 1)); fail_streak=0
+					if [ "$ok_streak" -ge 2 ]; then
+						healthy=1
+					else
+						healthy=0
+					fi
+				else
+					healthy=0; fail_streak=$((pf + 1)); ok_streak=0
+				fi
+			fi
+		fi
+
 		local metric=$((10 + idx * 10))
 		if [ "$healthy" = "1" ] && [ -z "$active" ]; then
 			active="$iface"
 			metric=10
 		fi
-		if [ "$enabled" = "1" ] && [ "$up" = "1" ] && [ -n "$gw" ] && [ -z "$SYSROOT" ]; then
-			ip route replace default via "$gw" dev "$dev" metric "$metric" >/dev/null 2>&1 || true
+		if [ "$enabled" = "1" ] && [ "$up" = "1" ] && [ -n "$gw" ]; then
+			apply_route_metric "$dev" "$gw" "$metric"
 		fi
-		local sep=","
+
+		local sep="," iface_j dev_j
 		[ "$first_item" = "1" ] && sep="" && first_item=0
-		items="${items}${sep}{\"iface\":\"${iface}\",\"dev\":\"${dev}\",\"up\":$([ "$up" = "1" ] && echo true || echo false),\"healthy\":$([ "$healthy" = "1" ] && echo true || echo false),\"metric\":${metric}}"
+		iface_j=$(json_esc "$iface")
+		dev_j=$(json_esc "$dev")
+		items="${items}${sep}{\"iface\":\"${iface_j}\",\"dev\":\"${dev_j}\",\"up\":$([ "$up" = "1" ] && echo true || echo false),\"healthy\":$([ "$healthy" = "1" ] && echo true || echo false),\"metric\":${metric},\"fail_streak\":${fail_streak},\"ok_streak\":${ok_streak}}"
 		IFS=','
 	done
 	IFS="$old_ifs"
 
+	if [ "$enabled" = "1" ] && [ -n "$prev_active" ] && [ -n "$active" ] && [ "$prev_active" != "$active" ]; then
+		flush_stale_flows
+	fi
+
 	mkdir -p "$(dirname "$STATE_JSON")" 2>/dev/null || true
-	local ts
+	local ts tmp_json active_j order_j
 	ts=$(date +%s 2>/dev/null || echo 0)
+	tmp_json="${STATE_JSON}.tmp.$$"
+	active_j=$(json_esc "$active")
+	order_j=$(json_esc "$order")
 	printf '{"ok":true,"enabled":%s,"active_egress":"%s","order":"%s","ts":%s,"egresses":[%s]}\n' \
-		"$([ "$enabled" = "1" ] && echo true || echo false)" "$active" "$order" "$ts" "$items" > "$STATE_JSON"
+		"$([ "$enabled" = "1" ] && echo true || echo false)" "$active_j" "$order_j" "$ts" "$items" > "$tmp_json"
+	mv -f "$tmp_json" "$STATE_JSON"
+}
+
+do_tick() {
+	mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+	if command -v flock >/dev/null 2>&1; then
+		(
+			flock -w 5 9 || exit 0
+			do_tick_inner
+		) 9>"$LOCK_FILE"
+	else
+		do_tick_inner
+	fi
 }
 
 cmd="${1:-tick}"
@@ -121,14 +375,17 @@ case "$cmd" in
 		do_tick
 		;;
 	sync-cron)
-		sync_cron
+		sync_cron 0
+		;;
+	clear-cron)
+		sync_cron 1
 		;;
 	status)
 		[ -r "$STATE_JSON" ] || do_tick
 		cat "$STATE_JSON"
 		;;
 	*)
-		echo "Usage: $0 {tick|apply|sync-cron|status}" >&2
+		echo "Usage: $0 {tick|apply|sync-cron|clear-cron|status}" >&2
 		exit 2
 		;;
 esac

@@ -25,3 +25,8 @@ reload_service() {
 		/usr/sbin/zwrt-wan-failover tick >/dev/null 2>&1 &
 	}
 }
+
+stop_service() {
+	[ -x /usr/sbin/zwrt-wan-failover ] && /usr/sbin/zwrt-wan-failover clear-cron >/dev/null 2>&1 || true
+	[ -x /usr/sbin/zwrt-usbnic ] && /usr/sbin/zwrt-usbnic remove >/dev/null 2>&1 || true
+}

@@ -328,8 +328,7 @@ return view.extend({
 
 		var usbModeSel = E('select', { 'class': 'zf-select', 'style': 'max-width:240px' }, [
 			E('option', { 'value': '41' }, '41 — RNDIS + AT + ADB（推荐/实机默认）'),
-			E('option', { 'value': '40' }, '40 — RNDIS + AT（无 ADB）'),
-			E('option', { 'value': '18' }, '18 — MBIM + AT')
+			E('option', { 'value': '40' }, '40 — RNDIS + AT（无 ADB）')
 		]);
 		usbModeSel.value = '41';
 
@@ -511,7 +510,7 @@ return view.extend({
 		/* ---- Expert Sub-card B: F27/F32 ADB & SSH Tunnel + ModExec ---- */
 		var sshEnableChk = E('input', { 'type': 'checkbox', 'checked': !!cfg.sshfwd_enable });
 		var sshLanPort = E('input', { 'type': 'number', 'class': 'zf-input zf-mono', 'min': 1024, 'max': 65535, 'value': String(cfg.sshfwd_lan_port || 2222) });
-		var sshFwdPort = E('input', { 'type': 'number', 'class': 'zf-input zf-mono', 'min': 1024, 'max': 65535, 'value': String(cfg.sshfwd_port || 22222) });
+		var sshFwdPort = E('input', { 'type': 'number', 'class': 'zf-input zf-mono', 'min': 1024, 'max': 65535, 'value': String(cfg.sshfwd_fwd_port || 2223) });
 		var sshStatusRow = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px' });
 
 		function renderSshState(s) {
@@ -535,7 +534,7 @@ return view.extend({
 			api.setBatch([
 				['sshfwd_enable', sshEnableChk.checked ? '1' : '0'],
 				['sshfwd_lan_port', sshLanPort.value.trim() || '2222'],
-				['sshfwd_port', sshFwdPort.value.trim() || '22222']
+				['sshfwd_fwd_port', sshFwdPort.value.trim() || '2223']
 			]).then(function(r) {
 				if (r && r.ok !== false) setBanner('ADB/SSH 转发配置已保存（守护进程 15 秒内自动拉起/收口）', 'is-ok');
 				else setBanner('保存失败：' + (r && r.error || '未知错误'), 'is-err');

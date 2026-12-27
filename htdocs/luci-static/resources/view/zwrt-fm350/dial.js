@@ -149,14 +149,25 @@ return view.extend({
 		var selPdp = E('select', { 'class': 'zf-select' }, ['IPV4V6', 'IP', 'IPV6'].map(function(v) {
 			return E('option', { 'value': v, 'selected': (cfg.pdp_type || 'IPV4V6') === v ? 'selected' : null }, v);
 		}));
-		var inpCid = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '1', 'max': '16', 'value': String(cfg.cid || 2) });
+		var inpCid = E('input', { 'class': 'zf-input zf-mono', 'type': 'number', 'min': '1', 'max': '16', 'value': String(cfg.cid || 1) });
 		var selAuth = E('select', { 'class': 'zf-select' }, [
 			['none', '无鉴权 (none)'], ['pap', 'PAP'], ['chap', 'CHAP'], ['both', 'PAP + CHAP']
 		].map(function(p) {
 			return E('option', { 'value': p[0], 'selected': (cfg.auth || 'none') === p[0] ? 'selected' : null }, p[1]);
 		}));
 		var inpUser = E('input', { 'class': 'zf-input', 'value': cfg.username || '', 'placeholder': '可选' });
-		var inpPass = E('input', { 'class': 'zf-input', 'type': 'password', 'value': cfg.password || '', 'placeholder': '可选' });
+		var hasPassword = !!cfg.has_password;
+		var inpPass = E('input', {
+			'class': 'zf-input',
+			'type': 'password',
+			'value': '',
+			'placeholder': hasPassword ? '已保存密码（留空保持不变）' : '可选'
+		});
+		var chkClearPass = E('input', { 'type': 'checkbox' });
+		var clearPassWrap = E('label', { 'style': 'display:' + (hasPassword ? 'inline-flex' : 'none') + ';align-items:center;gap:6px;margin-top:4px;font-size:11.5px;color:var(--zf-muted);cursor:pointer' }, [
+			chkClearPass,
+			'清除已保存密码'
+		]);
 		var selV6Mode = E('select', { 'class': 'zf-select' }, [
 			['dhcpv6', 'DHCPv6 (推荐)'], ['ra', 'SLAAC / RA'], ['static', '静态 /128'], ['off', '关闭 IPv6']
 		].map(function(p) {
@@ -171,6 +182,11 @@ return view.extend({
 		}));
 		var inpDns4A = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_primary || '119.29.29.29' });
 		var inpDns4B = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.dns4_secondary || '223.5.5.5' });
+		var inpNetProbes = E('input', {
+			'class': 'zf-input zf-mono',
+			'value': cfg.net_guard_probes || '223.5.5.5,119.29.29.29,2400:3200::1,2402:4e00::',
+			'placeholder': '逗号分隔 IPv4/IPv6 探针地址'
+		});
 
 		var cfgTtl = Number(cfg.ttl_fix || 0);
 		var isPresetTtl = (cfgTtl === 0 || cfgTtl === 64 || cfgTtl === 65 || cfgTtl === 128);
@@ -226,6 +242,7 @@ return view.extend({
 
 		var chkAutoDial = E('input', { 'type': 'checkbox', 'checked': cfg.auto_dial !== false ? 'checked' : null });
 		var chkIpv6 = E('input', { 'type': 'checkbox', 'checked': cfg.ipv6 ? 'checked' : null });
+		var chkV6Relay = E('input', { 'type': 'checkbox', 'checked': cfg.v6_lan_relay ? 'checked' : null });
 		var chkDnsForce = E('input', { 'type': 'checkbox', 'checked': cfg.dns_force !== false ? 'checked' : null });
 		var chkNetGuard = E('input', { 'type': 'checkbox', 'checked': cfg.net_guard !== false ? 'checked' : null });
 		var chkBootRec = E('input', { 'type': 'checkbox', 'checked': cfg.boot_recovery !== false ? 'checked' : null });
@@ -252,14 +269,15 @@ return view.extend({
 			var pairs = [
 				['apn', apnToSave],
 				['pdp_type', selPdp.value],
-				['cid', inpCid.value.trim() || '2'],
+				['cid', inpCid.value.trim() || '1'],
 				['auth', selAuth.value],
 				['username', inpUser.value],
-				['password', inpPass.value],
 				['v6_mode', selV6Mode.value],
+				['v6_lan_relay', chkV6Relay.checked ? '1' : '0'],
 				['unbound_policy', selUnbound.value],
 				['dns4_primary', inpDns4A.value.trim()],
 				['dns4_secondary', inpDns4B.value.trim()],
+				['net_guard_probes', inpNetProbes.value.trim()],
 				['ttl_fix', ttlToSave],
 				['auto_dial', chkAutoDial.checked ? '1' : '0'],
 				['ipv6', chkIpv6.checked ? '1' : '0'],
@@ -267,10 +285,27 @@ return view.extend({
 				['net_guard', chkNetGuard.checked ? '1' : '0'],
 				['boot_recovery', chkBootRec.checked ? '1' : '0']
 			];
+			if (chkClearPass.checked) {
+				pairs.push(['clear_password', '1']);
+			} else if (inpPass.value !== '') {
+				pairs.push(['password', inpPass.value]);
+			}
 			api.setBatch(pairs).then(function(r) {
 				if (!r || !r.ok) {
 					showNotice('保存失败：' + ((r && r.error) || '未知错误'), 'err');
 					return;
+				}
+				if (chkClearPass.checked) {
+					hasPassword = false;
+					chkClearPass.checked = false;
+					inpPass.value = '';
+					inpPass.placeholder = '可选';
+					clearPassWrap.style.display = 'none';
+				} else if (inpPass.value !== '') {
+					hasPassword = true;
+					inpPass.value = '';
+					inpPass.placeholder = '已保存密码（留空保持不变）';
+					clearPassWrap.style.display = 'inline-flex';
 				}
 				api.net().then(function(nr) {
 					if (nr && nr.net) {
@@ -311,10 +346,10 @@ return view.extend({
 							E('div', { 'class': 'zf-field' }, [E('label', {}, 'APN 模式'), selApnMode]),
 							E('div', { 'class': 'zf-field' }, [apnValLabel, apnAutoHint, inpApn]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, 'PDP 类型'), selPdp]),
-							E('div', { 'class': 'zf-field' }, [E('label', {}, '数据承载 CID (通常为 2)'), inpCid]),
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '数据承载 CID (默认 1)'), inpCid]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '鉴权方式'), selAuth]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '用户名'), inpUser]),
-							E('div', { 'class': 'zf-field' }, [E('label', {}, '密码'), inpPass])
+							E('div', { 'class': 'zf-field' }, [E('label', {}, '密码'), inpPass, clearPassWrap])
 						])
 					])
 				]),
@@ -326,6 +361,7 @@ return view.extend({
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '未绑定自愈策略'), selUnbound]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 1 (IPv4)'), inpDns4A]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '强制 DNS 2 (IPv4)'), inpDns4B]),
+							E('div', { 'class': 'zf-field', 'style': 'grid-column:1 / -1' }, [E('label', {}, '断网自愈自定义探针（IPv4/IPv6 逗号分隔）'), inpNetProbes]),
 							E('div', { 'class': 'zf-field' }, [E('label', {}, '出口 TTL / IPv6 HL 改写'), selTtlFix]),
 							E('div', { 'class': 'zf-field' }, [ttlRightLabel, ttlStatusHint, inpTtlCustom])
 						]),
@@ -333,6 +369,7 @@ return view.extend({
 							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '自动拨号'), api.makeToggle(chkAutoDial)]),
 							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '开机 5702 重建'), api.makeToggle(chkBootRec)]),
 							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '启用 IPv6 双栈'), api.makeToggle(chkIpv6)]),
+							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, 'IPv6 LAN 中继 (无 PD 自动配置)'), api.makeToggle(chkV6Relay)]),
 							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '强制公共 DNS'), api.makeToggle(chkDnsForce)]),
 							E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '断网自愈保活'), api.makeToggle(chkNetGuard)])
 						])
@@ -669,6 +706,33 @@ return view.extend({
 			mwStatusPills.push(E('span', { 'class': 'zf-pill is-brand' }, '当前主出口：' + foObj.active_egress));
 		}
 
+		var mwEgressTable = null;
+		if (foObj && Array.isArray(foObj.egresses) && foObj.egresses.length > 0) {
+			mwEgressTable = E('div', { 'style': 'overflow-x:auto;margin-bottom:12px' }, [
+				E('table', { 'class': 'zf-table' }, [
+					E('thead', {}, [E('tr', {}, [
+						E('th', {}, '出口接口'),
+						E('th', {}, '三层设备'),
+						E('th', {}, '在线'),
+						E('th', {}, '健康态 (防抖)'),
+						E('th', {}, 'Metric')
+					])]),
+					E('tbody', {}, foObj.egresses.map(function(eg) {
+						var isActive = foObj.active_egress && foObj.active_egress === eg.iface;
+						var streak = eg.fail_streak > 0 ? (' · 连续失败 ' + eg.fail_streak)
+							: (eg.ok_streak > 0 ? (' · 连续正常 ' + eg.ok_streak) : '');
+						return E('tr', {}, [
+							E('td', { 'class': 'zf-mono' }, (isActive ? '★ ' : '') + (eg.iface || '—')),
+							E('td', { 'class': 'zf-mono' }, eg.dev || '—'),
+							E('td', {}, [E('span', { 'class': 'zf-pill ' + (eg.up ? 'is-ok' : '') }, eg.up ? 'UP' : 'DOWN')]),
+							E('td', {}, [E('span', { 'class': 'zf-pill ' + (eg.healthy ? 'is-ok' : 'is-err') }, (eg.healthy ? '健康' : '异常') + streak)]),
+							E('td', { 'class': 'zf-mono' }, String(eg.metric != null ? eg.metric : '—'))
+						]);
+					}))
+				])
+			]);
+		}
+
 		var multiwanCard = E('div', { 'class': 'zf-card' }, [
 			E('div', { 'class': 'zf-card-head' }, [
 				E('div', { 'class': 'zf-card-title-row' }, [
@@ -678,6 +742,7 @@ return view.extend({
 				btnSaveMw
 			]),
 			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px' }, mwStatusPills),
+			mwEgressTable,
 			E('div', { 'class': 'zf-form-grid' }, [
 				E('div', { 'class': 'zf-field' }, [E('label', {}, '出口优先级顺序'), selOrder]),
 				E('div', { 'class': 'zf-field' }, [E('label', {}, '主连通性探测 IP'), inpProbe1]),
@@ -687,7 +752,7 @@ return view.extend({
 				E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, 'USB 手机共享即插即用（热插拔自动建口与清理）'), api.makeToggle(chkUsbNic)]),
 				E('div', { 'class': 'zf-toggle-item' }, [E('span', {}, '启用多出口自动主备切换（WAN ↔ 5G ↔ USB）'), api.makeToggle(chkFailover)])
 			])
-		]);
+		].filter(Boolean));
 
 		renderSafeBanner(safeSt);
 		poll.add(function() {

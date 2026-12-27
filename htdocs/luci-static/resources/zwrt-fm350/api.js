@@ -3,7 +3,7 @@
 'require rpc';
 'require ui';
 
-var ZWRT_FM350_VER = '1.4.0';
+var ZWRT_FM350_VER = '1.5.0';
 
 var rpcPing = rpc.declare({ object: 'luci.fm350', method: 'ping', expect: {} });
 var rpcStatus = rpc.declare({ object: 'luci.fm350', method: 'status', params: ['fresh'], expect: {} });
@@ -42,12 +42,21 @@ var rpcSshBootstrap = rpc.declare({ object: 'luci.fm350', method: 'sshbootstrap'
 var rpcMultiwanStatus = rpc.declare({ object: 'luci.fm350', method: 'multiwan_status', expect: {} });
 var rpcMultiwanSet = rpc.declare({ object: 'luci.fm350', method: 'multiwan_set', params: ['usbnic_enable', 'failover_enable', 'primary_order', 'probe_host', 'probe_host2'], expect: {} });
 
+var rpcSmsRead = rpc.declare({
+	object: 'luci.fm350.sms',
+	method: 'sms_read',
+	params: ['action', 'mem', 'number', '_rid'],
+	expect: {}
+});
+
 var rpcSmsAction = rpc.declare({
 	object: 'luci.fm350.sms',
 	method: 'sms',
 	params: ['action', 'destination', 'message', 'smsc', 'mem', 'indices', 'session_id', 'ttl_ms', 'dedup_key', 'enable', 'number', 'items', 'all', '_rid'],
 	expect: {}
 });
+
+var SMS_READ_ACTIONS = ['list', 'capacity', 'get_smsc', 'store_stats', 'store_read'];
 
 function unwrap(res) {
 	if (!res)
@@ -135,10 +144,34 @@ function maskId(v) {
 
 function extractOtp(text) {
 	var s = String(text || '');
-	if (!/(验证码|校验码|动态码|动态密码|code|otp)/i.test(s))
+	var kwRe = /(验证码|校验码|动态码|动态密码|确认码|安全码|verification\s*code|passcode|otp|code)/ig;
+	var kwHits = [];
+	var km;
+	while ((km = kwRe.exec(s)) !== null) {
+		kwHits.push(km.index + km[0].length);
+	}
+	if (!kwHits.length)
 		return '';
-	var m = s.match(/(?:^|\D)(\d{4,8})(?!\d)/);
-	return m ? m[1] : '';
+	var numRe = /(?:^|[^\d])(\d{4,8})(?!\d)/g;
+	var best = '';
+	var bestDist = Infinity;
+	var nm;
+	while ((nm = numRe.exec(s)) !== null) {
+		var code = nm[1];
+		var pos = nm.index + nm[0].indexOf(code);
+		if (/^(10000|10001|10010|10086|10099)$/.test(code))
+			continue;
+		if (code.length === 4 && Number(code) >= 2020 && Number(code) <= 2039)
+			continue;
+		for (var i = 0; i < kwHits.length; i++) {
+			var dist = Math.abs(pos - kwHits[i]);
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = code;
+			}
+		}
+	}
+	return best;
 }
 
 function copyText(text, btn, doneLabel) {
@@ -347,7 +380,17 @@ return baseclass.extend({
 
 	sms: function(action, opts) {
 		var o = opts || {};
-		var tmo = (action === 'send' || action === 'delete') ? 90000 : 20000;
+		var rid = 'zw' + Date.now().toString(36);
+		if (SMS_READ_ACTIONS.indexOf(action) >= 0) {
+			var rtmo = action === 'list' ? 30000 : 20000;
+			return call(rpcSmsRead, [
+				action,
+				o.mem || '',
+				o.number || '',
+				rid
+			], rtmo);
+		}
+		var tmo = (action === 'send' || action === 'delete' || action === 'set_smsc') ? 90000 : 20000;
 		return call(rpcSmsAction, [
 			action,
 			o.destination || '',
@@ -362,7 +405,7 @@ return baseclass.extend({
 			o.number || '',
 			Array.isArray(o.items) ? o.items : [],
 			!!o.all,
-			'zw' + Date.now().toString(36)
+			rid
 		], tmo);
 	}
 });

@@ -44,12 +44,43 @@ jobs:
           retention-days: 14
 
   package-contracts:
-    name: LuCI JS / Shell / Package Contracts
-    runs-on: ubuntu-latest
+    name: LuCI JS / Shell / ucode / Package Contracts
+    runs-on: ubuntu-24.04
+    env:
+      UCODE_REV: aabdeb4f5060c91c5929bf6d7af745c6aabf5ec5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Run contract test suite
+      - name: Restore cached ucode interpreter
+        id: ucode-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ci-ucode
+          key: zwrt-fm350-ucode-fs-v1-ubuntu2404-${{ env.UCODE_REV }}
+      - name: Build pinned ucode + fs module (on cache miss)
+        if: steps.ucode-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake libjson-c-dev
+          mkdir -p "$RUNNER_TEMP/ucode-src" /tmp/ci-ucode
+          curl -fsSL --retry 3 "https://github.com/ucode-lang/ucode/archive/${UCODE_REV}.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP/ucode-src" --strip-components=1
+          cmake -S "$RUNNER_TEMP/ucode-src" -B "$RUNNER_TEMP/ucode-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DFS_SUPPORT=ON \
+            -DUCI_SUPPORT=OFF -DUBUS_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DNL80211_SUPPORT=OFF -DRTNL_SUPPORT=OFF -DRESOLV_SUPPORT=OFF -DSTRUCT_SUPPORT=OFF
+          cmake --build "$RUNNER_TEMP/ucode-build" --target ucode fs_lib -j"$(nproc)"
+          install -m 0755 "$RUNNER_TEMP/ucode-build/ucode" /tmp/ci-ucode/ucode
+          cp -a "$RUNNER_TEMP/ucode-build"/libucode.so* /tmp/ci-ucode/
+          find "$RUNNER_TEMP/ucode-build" -name 'fs.so' -exec cp -a {} /tmp/ci-ucode/fs.so \;
+      - name: Run contract test suite (with real Linux ucode)
+        env:
+          UCODE_TEST_BIN: /tmp/ci-ucode/ucode
+          UCODE_LIB_DIR: /tmp/ci-ucode
+          LD_LIBRARY_PATH: /tmp/ci-ucode
         run: python3 -m unittest discover -s tests -v

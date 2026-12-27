@@ -3,8 +3,17 @@
 'require ui';
 'require zwrt-fm350.api as api';
 
+var GSM7_BASIC = '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà';
+var GSM7_EXT = '\f^{}\\[~]|€';
+
 function isGsm7(str) {
-	return /^[\u0000-\u007f]*$/.test(String(str || ''));
+	var s = String(str || '');
+	for (var i = 0; i < s.length; i++) {
+		var ch = s.charAt(i);
+		if (GSM7_BASIC.indexOf(ch) < 0 && GSM7_EXT.indexOf(ch) < 0)
+			return false;
+	}
+	return true;
 }
 
 function smsCounter(str) {
@@ -12,8 +21,12 @@ function smsCounter(str) {
 	if (!s.length)
 		return { enc: 'GSM-7', len: 0, limit: 160, parts: 0 };
 	if (isGsm7(s)) {
-		var parts = s.length <= 160 ? 1 : Math.ceil(s.length / 153);
-		return { enc: 'GSM-7', len: s.length, limit: parts === 1 ? 160 : parts * 153, parts: parts };
+		var septets = 0;
+		for (var i = 0; i < s.length; i++) {
+			septets += (GSM7_EXT.indexOf(s.charAt(i)) >= 0) ? 2 : 1;
+		}
+		var parts = septets <= 160 ? 1 : Math.ceil(septets / 153);
+		return { enc: 'GSM-7', len: septets, limit: parts === 1 ? 160 : parts * 153, parts: parts };
 	}
 	var uparts = s.length <= 70 ? 1 : Math.ceil(s.length / 67);
 	return { enc: 'UCS2 (中文)', len: s.length, limit: uparts === 1 ? 70 : uparts * 67, parts: uparts };
@@ -90,7 +103,11 @@ return view.extend({
 		var smscRes = initial[1] || {};
 		var cfg = (initial[2] && initial[2].ok && initial[2].config) ? initial[2].config : {};
 		var sum = initial[3] || {};
-		var activeOpName = String((sum && sum.signal && (sum.signal.operator_name || sum.signal.operator)) || '');
+		var activeOpName = String(
+			(sum && sum.summary && sum.summary.operator_name) ||
+			(sum && sum.signal && (sum.signal.operator_name || sum.signal.operator)) ||
+			''
+		);
 
 		var state = {
 			entries: (smsRes.ok && Array.isArray(smsRes.entries)) ? smsRes.entries : [],
@@ -238,7 +255,7 @@ return view.extend({
 
 		msgInput.addEventListener('input', function() {
 			var c = smsCounter(msgInput.value);
-			counterEl.textContent = c.enc + ' · ' + c.len + ' / ' + c.limit + (c.parts > 1 ? '（拆分为 ' + c.parts + ' 条，建议单条发送）' : '');
+			counterEl.textContent = c.enc + ' · ' + c.len + ' / ' + c.limit + (c.parts > 1 ? '（将自动拆分为 ' + c.parts + ' 条长短信发送）' : '');
 		});
 
 		function renderStorage() {
@@ -398,19 +415,25 @@ return view.extend({
 					bubbleChildren.push(otpBtn);
 				}
 
-				var metaActions = [E('span', {}, (m.time || '未知时间') + (m.archived ? ' · 本地发件归档' : (' · SIM #' + m.index)))];
-				if (m.index != null) {
+				var partIndices = (Array.isArray(m.parts) && m.parts.length) ? m.parts.map(Number) : (m.index != null ? [Number(m.index)] : []);
+				var simTag = m.archived ? ' · 本地发件归档'
+					: (partIndices.length > 1 ? (' · SIM #' + partIndices.join(',') + ' (' + partIndices.length + '分片)') : (' · SIM #' + m.index));
+				var metaActions = [E('span', {}, (m.time || '未知时间') + simTag)];
+				if (partIndices.length > 0) {
 					var delBtn = E('button', {
 						'type': 'button',
 						'class': 'zf-btn zf-btn-sm',
 						'style': 'padding:2px 7px;font-size:11px',
 						'click': function() {
-							api.confirmModal('删除 SIM 短信', '确定删除 SIM 槽位 #' + m.index + ' 的这条短信吗？', '删除后无法从 SIM 卡恢复。', '确认删除', true)
+							var desc = partIndices.length > 1
+								? ('确定删除长短信的全部 ' + partIndices.length + ' 个 SIM 分片 (#' + partIndices.join(', #') + ') 吗？')
+								: ('确定删除 SIM 槽位 #' + m.index + ' 的这条短信吗？');
+							api.confirmModal('删除 SIM 短信', desc, '删除后无法从 SIM 卡恢复。', '确认删除', true)
 								.then(function(ok) {
 									if (!ok) return;
-									return api.sms('delete', { indices: [Number(m.index)] }).then(function(r) {
+									return api.sms('delete', { indices: partIndices }).then(function(r) {
 										if (r && r.ok) {
-											setBanner('已删除短信 #' + m.index, 'is-ok');
+											setBanner('已删除短信 #' + partIndices.join(','), 'is-ok');
 											return refreshSms();
 										}
 										setBanner('删除失败：' + (r && r.error || '未知错误'), 'is-err');
@@ -455,7 +478,14 @@ return view.extend({
 				if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
 				return Number(a.index || 0) - Number(b.index || 0);
 			});
-			var toDelete = sorted.slice(0, sorted.length - keep).map(function(e) { return Number(e.index); });
+			var toDelete = [];
+			sorted.slice(0, sorted.length - keep).forEach(function(e) {
+				if (Array.isArray(e.parts) && e.parts.length) {
+					e.parts.forEach(function(p) { toDelete.push(Number(p)); });
+				} else {
+					toDelete.push(Number(e.index));
+				}
+			});
 			api.confirmModal(
 				'清理 SIM 卡旧短信',
 				'将删除最旧的 ' + toDelete.length + ' 条 SIM 卡短信，保留最新的 ' + keep + ' 条。',
@@ -501,9 +531,16 @@ return view.extend({
 
 		btnClearThread.addEventListener('click', function() {
 			var num = state.selected;
-			var indices = state.entries
+			var indices = [];
+			state.entries
 				.filter(function(e) { return normalizeNumber(e.number) === num && e.index != null; })
-				.map(function(e) { return Number(e.index); });
+				.forEach(function(e) {
+					if (Array.isArray(e.parts) && e.parts.length) {
+						e.parts.forEach(function(p) { indices.push(Number(p)); });
+					} else {
+						indices.push(Number(e.index));
+					}
+				});
 			if (!indices.length) return;
 			api.confirmModal('清空会话 SIM 短信', '将从 SIM 卡删除与 ' + num + ' 关联的 ' + indices.length + ' 条短信。', '此操作不可撤销。', '全部删除', true)
 				.then(function(ok) {
@@ -577,6 +614,7 @@ return view.extend({
 		var whAlertNet = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_net });
 		var whAlertQuota = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_quota });
 		var whAlertTemp = E('input', { 'type': 'checkbox', 'checked': !!cfg.webhook_alert_temp });
+		var chkAutoPrune = E('input', { 'type': 'checkbox', 'checked': !!cfg.sms_auto_prune });
 		var whType = E('select', { 'class': 'zf-select' }, [
 			E('option', { 'value': 'feishu' }, '飞书机器人 (Feishu Webhook)'),
 			E('option', { 'value': 'wecom' }, '企业微信机器人 (WeCom Webhook)'),
@@ -586,15 +624,21 @@ return view.extend({
 		]);
 		whType.value = cfg.webhook_type || 'custom';
 
+		var hasWhSecret = !!cfg.has_webhook_secret;
 		var whUrl = E('input', { 'class': 'zf-input zf-mono', 'value': cfg.webhook_url || '', 'placeholder': 'https://open.feishu.cn/open-apis/bot/v2/hook/...' });
-		var whSecret = E('input', { 'type': 'password', 'class': 'zf-input zf-mono', 'value': cfg.webhook_secret || '', 'placeholder': '可选：Bearer Token / Telegram Chat ID' });
+		var whSecret = E('input', { 'type': 'password', 'class': 'zf-input zf-mono', 'value': '', 'placeholder': hasWhSecret ? '已保存密钥（留空保持不变）' : '可选：飞书签名密钥 / Bearer Token / Telegram Chat ID' });
+		var chkClearWhSecret = E('input', { 'type': 'checkbox' });
+		var clearWhSecretWrap = E('label', { 'style': 'display:' + (hasWhSecret ? 'inline-flex' : 'none') + ';align-items:center;gap:6px;margin-top:4px;font-size:11.5px;color:var(--zf-muted);cursor:pointer' }, [
+			chkClearWhSecret,
+			'清除已保存密钥'
+		]);
 		var whSecretLbl = E('label', {}, '附加参数 / Secret / Chat ID');
 
 		function updateWebhookHints() {
 			var t = whType.value;
 			if (t === 'feishu') {
 				whUrl.placeholder = 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx';
-				whSecretLbl.textContent = '飞书可选鉴权 Header（留空即可）';
+				whSecretLbl.textContent = '飞书可选签名密钥 Secret（纯 Rust HMAC-SHA256 加签）';
 			} else if (t === 'wecom') {
 				whUrl.placeholder = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx';
 				whSecretLbl.textContent = '可选鉴权 Header（企业微信一般留空）';
@@ -608,45 +652,65 @@ return view.extend({
 				whUrl.placeholder = 'https://example.com/hook/sms';
 				whSecretLbl.textContent = '可选 Authorization Token（将以 Bearer 附带）';
 			}
+			whSecret.placeholder = hasWhSecret ? '已保存密钥（留空保持不变）' : '可选：密钥 / Token / Chat ID';
 		}
 		whType.addEventListener('change', updateWebhookHints);
 		updateWebhookHints();
+
+		function buildWebhookPairs() {
+			var pairs = [
+				['webhook_enable', whEnable.checked ? '1' : '0'],
+				['webhook_type', whType.value],
+				['webhook_url', whUrl.value.trim()],
+				['webhook_alert_net', whAlertNet.checked ? '1' : '0'],
+				['webhook_alert_quota', whAlertQuota.checked ? '1' : '0'],
+				['webhook_alert_temp', whAlertTemp.checked ? '1' : '0'],
+				['sms_auto_prune', chkAutoPrune.checked ? '1' : '0']
+			];
+			if (chkClearWhSecret.checked) {
+				pairs.push(['clear_webhook_secret', '1']);
+			} else if (whSecret.value.trim() !== '') {
+				pairs.push(['webhook_secret', whSecret.value.trim()]);
+			}
+			return pairs;
+		}
+
+		function syncWhSecretAfterSave() {
+			if (chkClearWhSecret.checked) {
+				hasWhSecret = false;
+				chkClearWhSecret.checked = false;
+				whSecret.value = '';
+				clearWhSecretWrap.style.display = 'none';
+			} else if (whSecret.value.trim() !== '') {
+				hasWhSecret = true;
+				whSecret.value = '';
+				clearWhSecretWrap.style.display = 'inline-flex';
+			}
+			updateWebhookHints();
+		}
 
 		var btnSaveWh = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-primary' }, '保存转发配置');
 		var btnTestWh = E('button', { 'type': 'button', 'class': 'zf-btn zf-btn-ok' }, '发送测试推送');
 
 		btnSaveWh.addEventListener('click', function() {
 			btnSaveWh.disabled = true;
-			api.setBatch([
-				['webhook_enable', whEnable.checked ? '1' : '0'],
-				['webhook_type', whType.value],
-				['webhook_url', whUrl.value.trim()],
-				['webhook_secret', whSecret.value.trim()],
-				['webhook_alert_net', whAlertNet.checked ? '1' : '0'],
-				['webhook_alert_quota', whAlertQuota.checked ? '1' : '0'],
-				['webhook_alert_temp', whAlertTemp.checked ? '1' : '0']
-			]).then(function(r) {
+			api.setBatch(buildWebhookPairs()).then(function(r) {
 				btnSaveWh.disabled = false;
-				if (r && r.ok !== false)
+				if (r && r.ok !== false) {
+					syncWhSecretAfterSave();
 					setBanner('Webhook 短信转发与 5G 运维告警配置已保存并热生效', 'is-ok');
-				else
+				} else {
 					setBanner('保存转发配置失败：' + (r && r.error || '未知错误'), 'is-err');
+				}
 			});
 		});
 
 		btnTestWh.addEventListener('click', function() {
 			btnTestWh.disabled = true;
 			setBanner('正在先保存配置并发送测试 Webhook 推送…', '');
-			api.setBatch([
-				['webhook_enable', whEnable.checked ? '1' : '0'],
-				['webhook_type', whType.value],
-				['webhook_url', whUrl.value.trim()],
-				['webhook_secret', whSecret.value.trim()],
-				['webhook_alert_net', whAlertNet.checked ? '1' : '0'],
-				['webhook_alert_quota', whAlertQuota.checked ? '1' : '0'],
-				['webhook_alert_temp', whAlertTemp.checked ? '1' : '0']
-			]).then(function(sr) {
+			api.setBatch(buildWebhookPairs()).then(function(sr) {
 				if (!sr || sr.ok === false) return sr;
+				syncWhSecretAfterSave();
 				return api.webhookTest();
 			}).then(function(r) {
 				btnTestWh.disabled = false;
@@ -666,7 +730,7 @@ return view.extend({
 				E('div', { 'class': 'zf-toggle-row' }, [
 					E('div', {}, [
 						E('div', { 'style': 'font-weight:600' }, '启用 Webhook 推送总开关（含新短信转发）'),
-						E('div', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '守护进程每 60 秒比对 SIM 新收短信并去重转发（自动高亮验证码）；也可勾选下方 5G 运维事件推送')
+						E('div', { 'style': 'font-size:12px;color:var(--zf-muted)' }, '守护进程每 60 秒比对 SIM 新收短信并去重转发（自动高亮验证码、支持长短信重组）；也可勾选下方 5G 运维事件推送')
 					]),
 					api.makeToggle(whEnable)
 				]),
@@ -682,11 +746,15 @@ return view.extend({
 					E('div', { 'class': 'zf-toggle-item' }, [
 						E('span', {}, '模组 ≥80°C 高温预警'),
 						api.makeToggle(whAlertTemp)
+					]),
+					E('div', { 'class': 'zf-toggle-item' }, [
+						E('span', {}, 'SIM 满载 (≥90%) 自动清理最旧已读短信'),
+						api.makeToggle(chkAutoPrune)
 					])
 				]),
 				E('div', { 'class': 'zf-form-grid' }, [
 					E('div', { 'class': 'zf-field' }, [E('label', {}, '推送通道类型'), whType]),
-					E('div', { 'class': 'zf-field' }, [whSecretLbl, whSecret]),
+					E('div', { 'class': 'zf-field' }, [whSecretLbl, whSecret, clearWhSecretWrap]),
 					E('div', { 'class': 'zf-field', 'style': 'grid-column:1 / -1' }, [E('label', {}, 'Webhook URL'), whUrl])
 				])
 			]),

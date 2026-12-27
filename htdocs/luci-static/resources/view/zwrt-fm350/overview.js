@@ -64,6 +64,8 @@ return view.extend({
 		var showSecrets = false;
 		var showAllTemp = false;
 		var huntTimer = null;
+		var inFlight = false;
+		var pageEl = null;
 
 		var statusEnv = loaded[0] || {};
 		var histEnv = loaded[1] || {};
@@ -483,11 +485,13 @@ return view.extend({
 						].filter(Boolean))
 					]),
 					E('div', { 'class': 'zf-subcard-body', 'style': 'padding:6px 10px' }, [
-						E('table', { 'class': 'zf-table' }, [
-							E('thead', {}, [E('tr', {}, [
-								E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, '信号对比'), E('th', { 'style': 'text-align:right' }, '操作')
-							])]),
-							E('tbody', {}, rows)
+						E('div', { 'style': 'overflow-x:auto' }, [
+							E('table', { 'class': 'zf-table' }, [
+								E('thead', {}, [E('tr', {}, [
+									E('th', {}, '制式'), E('th', {}, '频段'), E('th', {}, 'PCI'), E('th', {}, 'ARFCN'), E('th', {}, '信号对比'), E('th', { 'style': 'text-align:right' }, '操作')
+								])]),
+								E('tbody', {}, rows)
+							])
 						])
 					])
 				]));
@@ -560,7 +564,22 @@ return view.extend({
 			renderAll();
 		}
 
+		function stopHunt() {
+			huntMode = false;
+			if (huntTimer) {
+				clearInterval(huntTimer);
+				huntTimer = null;
+			}
+			btnHunt.className = 'zf-btn zf-btn-sm';
+			btnHunt.textContent = '🎯 寻星模式 (2s)';
+			scopePill.className = 'zf-pill';
+			scopePill.textContent = '常规 10s 刷新';
+		}
+
 		function refresh(fresh) {
+			if (inFlight)
+				return Promise.resolve();
+			inFlight = true;
 			return Promise.all([
 				api.status(!!fresh),
 				api.rfHistory(),
@@ -569,6 +588,8 @@ return view.extend({
 			]).then(function(res) {
 				writeOverviewCache(res[0], res[1], res[2], res[3]);
 				ingestResponses(res[0], res[1], res[2], res[3]);
+			}).finally(function() {
+				inFlight = false;
 			});
 		}
 
@@ -581,25 +602,33 @@ return view.extend({
 			renderAll();
 		});
 
+		function onPageHide() {
+			stopHunt();
+			window.removeEventListener('pagehide', onPageHide);
+		}
+		window.addEventListener('pagehide', onPageHide);
+
 		btnHunt.addEventListener('click', function() {
-			huntMode = !huntMode;
-			if (huntTimer) {
-				clearInterval(huntTimer);
-				huntTimer = null;
-			}
 			if (huntMode) {
-				btnHunt.className = 'zf-btn zf-btn-ok zf-btn-sm';
-				btnHunt.textContent = '🎯 寻星中 (2s) · 点击停止';
-				scopePill.className = 'zf-pill is-ok';
-				scopePill.textContent = '寻星高频 2s 采样';
-				refresh(true);
-				huntTimer = setInterval(function() { refresh(true); }, 2000);
-			} else {
-				btnHunt.className = 'zf-btn zf-btn-sm';
-				btnHunt.textContent = '🎯 寻星模式 (2s)';
-				scopePill.className = 'zf-pill';
-				scopePill.textContent = '常规 10s 刷新';
+				stopHunt();
+				return;
 			}
+			huntMode = true;
+			btnHunt.className = 'zf-btn zf-btn-ok zf-btn-sm';
+			btnHunt.textContent = '🎯 寻星中 (2s) · 点击停止';
+			scopePill.className = 'zf-pill is-ok';
+			scopePill.textContent = '寻星高频 2s 采样';
+			refresh(true);
+			huntTimer = setInterval(function() {
+				if (pageEl && !pageEl.isConnected) {
+					stopHunt();
+					window.removeEventListener('pagehide', onPageHide);
+					return;
+				}
+				if (document.hidden)
+					return;
+				refresh(true);
+			}, 2000);
 		});
 
 		btnDial.addEventListener('click', function() {
@@ -637,10 +666,15 @@ return view.extend({
 			refresh(false);
 		}
 		poll.add(function() {
-			if (!huntMode) return refresh(false);
+			if (pageEl && !pageEl.isConnected) {
+				stopHunt();
+				window.removeEventListener('pagehide', onPageHide);
+				return;
+			}
+			if (!huntMode && !document.hidden) return refresh(false);
 		}, 10);
 
-		return E('div', { 'class': 'zf-page' }, [
+		pageEl = E('div', { 'class': 'zf-page' }, [
 			errBanner,
 			safeBanner,
 			heroCard,
@@ -649,6 +683,7 @@ return view.extend({
 			scopeCard,
 			detailGrid
 		]);
+		return pageEl;
 	},
 
 	handleSaveApply: null,

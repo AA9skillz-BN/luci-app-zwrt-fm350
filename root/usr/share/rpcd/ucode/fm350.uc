@@ -46,6 +46,7 @@ import * as uci from 'uci';
 /* ---- RPC 目标 ---- */
 
 const PID_FILE = '/var/run/fm350d.pid';
+const LOCK_FILE = '/var/run/fm350d.lock';
 
 /* 读缓存目录与 TTL（秒）：
  *   - age <= CACHE_TTL (25s)：直接零 fork 返回缓存；
@@ -128,31 +129,32 @@ function findBinary(cands) {
 }
 
 /* /proc/net/tcp 是否有 127.0.0.1:<port> 的 LISTEN(0A) 行。
- * 端口转十六进制大写（8766 → 223D），本地地址列形如 "0100007F:223D"；
+ * 端口固定转 4 位十六进制大写（80 → 0050，8766 → 223E），
+ * 同时兼容小端 (0100007F) 与大端 (7F000001) 架构；
  * 状态列必须带空格的 ' 0A '，避免匹配到 inode/计时列里的 0A 子串。 */
 function toHexUpper(n) {
 	const digits = '0123456789ABCDEF';
 	let v = int(n);
 	if (v < 0)
 		v = 0;
-	if (v == 0)
-		return '0';
 	let out = '';
 	while (v > 0) {
 		out = substr(digits, v % 16, 1) + out;
 		v = int(v / 16);
 	}
-	if (length(out) % 2 == 1)
+	while (length(out) < 4)
 		out = '0' + out;
 	return out;
 }
 
 function tcpHasListen(tcpContent, port) {
-	const key = '0100007F:' + toHexUpper(port);
+	const hex = toHexUpper(port);
+	const keyLe = '0100007F:' + hex;
+	const keyBe = '7F000001:' + hex;
 	let lines = split(tcpContent, '\n');
 	for (let i = 0; i < length(lines); i++) {
 		let line = lines[i];
-		if (index(line, key) < 0)
+		if (index(line, keyLe) < 0 && index(line, keyBe) < 0)
 			continue;
 		if (index(line, ' 0A ') >= 0)
 			return true;
@@ -272,9 +274,9 @@ function rpcCall(method, params, timeoutSec) {
 
 /* ---- LuCI 卡死防御：存活门与读缓存 ---- */
 
-/* 存活门：读 pidfile → /proc/<pid>/cmdline 验证进程身份，全程零 fork。 */
-function daemon_alive() {
-	let txt = fs.readfile(PID_FILE);
+/* 存活门：依次检查 pidfile → lockfile PID → /proc/net/tcp 回环监听，全程零 fork。 */
+function pid_is_fm350d(path) {
+	let txt = fs.readfile(path);
 	if (txt == null)
 		return false;
 	let m = match('' + txt, /[0-9]+/);
@@ -284,6 +286,17 @@ function daemon_alive() {
 	if (cmd == null)
 		return false;
 	return index('' + cmd, 'fm350d') >= 0;
+}
+
+function daemon_alive() {
+	if (pid_is_fm350d(PID_FILE) || pid_is_fm350d(LOCK_FILE))
+		return true;
+	try {
+		const tcp = fs.readfile('/proc/net/tcp');
+		if (tcp != null && length(tcp) > 0 && tcpHasListen('' + tcp, rpcPort()))
+			return true;
+	} catch (e) { /* 忽略 */ }
+	return false;
 }
 
 /* 缓存键白名单（杜绝路径穿越）；超长键直接不缓存。 */
@@ -305,7 +318,7 @@ function cache_read_entry(key) {
 	let m = match(substr(s, 0, nl), /^[0-9]+/);
 	if (m == null)
 		return null;
-	let ts = 0 + m[0];
+	let ts = int(m[0]);
 	let age = time() - ts;
 	if (age < 0)
 		age = 0;
@@ -320,7 +333,7 @@ function cache_put(key, raw) {
 	if (!cache_key_ok(key))
 		return;
 	const target = CACHE_DIR + '/fm350.cache.' + key;
-	const tmp = target + '.tmp.' + time();
+	const tmp = target + '.tmp.' + time() + '.' + (ridSeq++);
 	const body = '' + time() + '\n' + raw;
 	if (fs.writefile(tmp, body)) {
 		if (!fs.rename(tmp, target)) {
@@ -491,9 +504,9 @@ return {
 					return { ok: false, error: '出口优先级列表格式不合法' };
 				let h1 = trim(s(get_arg(req, 'probe_host', '223.5.5.5')));
 				let h2 = trim(s(get_arg(req, 'probe_host2', '119.29.29.29')));
-				if (!match(h1, /^[a-zA-Z0-9.-]{3,64}$/))
+				if (!match(h1, /^[A-Za-z0-9][A-Za-z0-9.-]{2,63}$/))
 					return { ok: false, error: '主探测目标格式不合法' };
-				if (h2 != '' && !match(h2, /^[a-zA-Z0-9.-]{3,64}$/))
+				if (h2 != '' && !match(h2, /^[A-Za-z0-9][A-Za-z0-9.-]{2,63}$/))
 					return { ok: false, error: '备探测目标格式不合法' };
 
 				let cur = uci.cursor();
@@ -505,7 +518,7 @@ return {
 				cur.set('fm350', 'multiwan', 'probe_host2', h2);
 				cur.commit('fm350');
 
-				let p = fs.popen('(/usr/sbin/zwrt-usbnic sync; /usr/sbin/zwrt-wan-failover sync-cron; /usr/sbin/zwrt-wan-failover tick) >/dev/null 2>&1 &', 'r');
+				let p = fs.popen('(/usr/sbin/zwrt-usbnic sync; /usr/sbin/zwrt-wan-failover sync-cron; /usr/sbin/zwrt-wan-failover tick) </dev/null >/dev/null 2>&1 &', 'r');
 				if (p) p.close();
 				return {
 					ok: true,
@@ -757,7 +770,28 @@ return {
 	},
 
 	'luci.fm350.sms': {
-		/* 聚合动作入口（移植自 MT5700 的短信中心页）。
+		/* 只读短信查询聚合入口（严格白名单，授权给 read ACL） */
+		'sms_read': {
+			'args': { 'action': '', 'mem': '', 'number': '', '_rid': '' },
+			'call': function(req) {
+				let a = (req && req.args) ? req.args : {};
+				let action = (a.action != null) ? s(a.action) : '';
+				if (action == '')
+					return { ok: false, error: '缺少 action' };
+				let readOnly = ['list', 'capacity', 'get_smsc', 'store_stats', 'store_read'];
+				if (index(readOnly, action) < 0)
+					return { ok: false, error: '只读短信接口不支持该动作: ' + action };
+				let params = { action: action, _rid: (a._rid != null) ? s(a._rid) : null };
+				if (a.mem != null && s(a.mem) != '')
+					params.mem = s(a.mem);
+				if (a.number != null && s(a.number) != '')
+					params.number = s(a.number);
+				let to = (action == 'list') ? 25 : TMO_READ;
+				return rpc_cached('sms', params, to, null, true);
+			}
+		},
+
+		/* 聚合动作入口（移植自 MT5700 的短信中心页，仅授权给 write ACL）。
 		 * args 顺序与前端 rpc.declare 的 params 列表**严格一致**——LuCI 按
 		 * 位置绑定实参，错位会让参数落到相邻字段。
 		 * args 的**字面量类型**决定 rpcd 怎么校验入参（MT5700 实测教训）：
@@ -785,6 +819,12 @@ return {
 					params.destination = s(a.destination);
 				if (a.message != null)
 					params.message = a.message;
+				if (a.smsc != null && s(a.smsc) != '')
+					params.smsc = s(a.smsc);
+				if (a.mem != null && s(a.mem) != '')
+					params.mem = s(a.mem);
+				if (a.enable != null)
+					params.enable = a.enable;
 				if (a.number != null)
 					params.number = s(a.number);
 				if (a.dedup_key != null)
@@ -799,9 +839,9 @@ return {
 					params.items = a.items;
 				if (type(a.indices) == 'array')
 					params.indices = a.indices;
-				/* 发送/删除写类给写预算；list/capacity/会话/归档给读预算 */
-				let to = (action == 'send' || action == 'delete')
-					? TMO_WRITE : TMO_READ;
+				/* 发送/删除/改 SMSC 给写预算；list 给 25s 读预算；其余给标准读预算 */
+				let to = (action == 'send' || action == 'delete' || action == 'set_smsc')
+					? TMO_WRITE : (action == 'list' ? 25 : TMO_READ);
 				return rpc_cached('sms', params, to, null, true);
 			}
 		},

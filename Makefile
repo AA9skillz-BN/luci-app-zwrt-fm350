@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-zwrt-fm350
-PKG_VERSION:=1.4.0
+PKG_VERSION:=1.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-only
 PKG_MAINTAINER:=AA9skillz-BN
@@ -140,7 +140,14 @@ define Package/$(PKG_NAME)/prerm
 	/usr/sbin/fm350d hangup >/dev/null 2>&1 || true
 	/etc/init.d/fm350d disable 2>/dev/null || true
 	/etc/init.d/fm350-usb-compat disable 2>/dev/null || true
+	/etc/init.d/zwrt-multiwan stop 2>/dev/null || true
 	/etc/init.d/zwrt-multiwan disable 2>/dev/null || true
+	[ -x /usr/sbin/zwrt-usbnic ] && /usr/sbin/zwrt-usbnic remove >/dev/null 2>&1 || true
+	if [ -f /etc/crontabs/root ] && grep -q '# zwrt-wan-failover' /etc/crontabs/root 2>/dev/null; then
+		grep -v '# zwrt-wan-failover' /etc/crontabs/root > /tmp/zwrt-fm350-cron.tmp 2>/dev/null || : > /tmp/zwrt-fm350-cron.tmp
+		mv -f /tmp/zwrt-fm350-cron.tmp /etc/crontabs/root
+		[ -x /etc/init.d/cron ] && /etc/init.d/cron reload >/dev/null 2>&1 || true
+	fi
 	rm -f /tmp/luci-indexcache* /tmp/zwrt-fm350-temp /usr/share/nftables.d/ruleset-post/91-zwrt-fm350-ttl.nft
 	if command -v nft >/dev/null 2>&1; then
 		nft 'add table inet zwrt_fm350_ttl; delete table inet zwrt_fm350_ttl' >/dev/null 2>&1 || true
